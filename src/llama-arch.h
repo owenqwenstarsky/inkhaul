@@ -16,6 +16,7 @@ enum llm_arch {
     LLM_ARCH_DFLASH,
     LLM_ARCH_INKLING2,
     LLM_ARCH_INKLING2_LOOP,
+    LLM_ARCH_KOLIBRI1,
     LLM_ARCH_QWEN35,
     LLM_ARCH_QWEN35MOE,
     LLM_ARCH_UNKNOWN,
@@ -129,6 +130,9 @@ enum llm_kv {
     LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,
     LLM_KV_ATTENTION_INDEXER_KPOOL,
     LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL,
+    LLM_KV_ATTENTION_INDEXER_TYPES,
+    LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS,
+    LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,
     LLM_KV_ATTENTION_SHARED_KV_LAYERS,
     LLM_KV_ATTENTION_KV_SOURCE_MAP,
     LLM_KV_ATTENTION_RECURRENT_LAYERS,
@@ -427,3 +431,6 @@ bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);
+bool llm_arch_supports_sm_tensor(const llm_arch & arch);
+// with LLAMA_SPLIT_MODE_TENSOR: false if attention is always mirrored (LLAMA_TP_ATTN_MIRROR)
+bool llm_arch_sm_tensor_splits_attn(const llm_arch & arch);

@@ -214,7 +214,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            auto * dev = model.dev_kv(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -2986,6 +2986,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+const llama_kv_cells & llama_kv_cache_context::get_cells(llama_seq_id seq_id) const {
+    return kv->get_cells(seq_id);
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

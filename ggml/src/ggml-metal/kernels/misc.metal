@@ -513,6 +513,98 @@ typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
 
+// s1*tanh(s0*g)*sigmoid(g) * s3*tanh(s2*u), as the separate scale, tanh, sigmoid and mul kernels compute it
+// one threadgroup per row of [ne0, ne1, ne2], g and u are rows of their own strides (the halves of a merged gate_up)
+kernel void kernel_situ_f32(
+        constant ggml_metal_kargs_situ & args,
+        device const char * g,
+        device const char * u,
+        device       char * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    // each product is rounded as in the separate kernels: no reassociation of the scales, no fma
+#pragma clang fp reassociate(off)
+#pragma METAL fp contract(off)
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+
+    device const float * g_row = (device const float *) (g   + i1*args.nbg1 + i2*args.nbg2);
+    device const float * u_row = (device const float *) (u   + i1*args.nbu1 + i2*args.nbu2);
+    device       float * d_row = (device       float *) (dst + i1*args.nb1  + i2*args.nb2);
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        const float x = g_row[i0];
+        const float a = args.s1*precise::tanh(args.s0*x);
+        const float b = 1/(1 + exp(-x));
+        const float c = args.s3*precise::tanh(args.s2*u_row[i0]);
+        d_row[i0] = (a*b)*c;
+    }
+}
+
+// (c - tanh(f)*c) + tanh(g)*m, as the separate tanh, mul, sub and add kernels compute it: no reassociation, no fma
+// one threadgroup per row of [ne0, ne1, ne2]
+kernel void kernel_ctrl_mix_f32(
+        constant ggml_metal_kargs_ctrl_mix & args,
+        device const char * f,
+        device const char * g,
+        device const char * c,
+        device const char * m,
+        device       char * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+#pragma clang fp reassociate(off)
+#pragma METAL fp contract(off)
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+
+    device const float * f_row = (device const float *) (f   + i1*args.nbf1 + i2*args.nbf2);
+    device const float * g_row = (device const float *) (g   + i1*args.nbg1 + i2*args.nbg2);
+    device const float * c_row = (device const float *) (c   + i1*args.nbc1 + i2*args.nbc2);
+    device const float * m_row = (device const float *) (m   + i1*args.nbm1 + i2*args.nbm2);
+    device       float * d_row = (device       float *) (dst + i1*args.nb1  + i2*args.nb2);
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        const float cv = c_row[i0];
+        const float pf = precise::tanh(f_row[i0])*cv;
+        const float pg = precise::tanh(g_row[i0])*m_row[i0];
+        const float sv = cv - pf;
+        d_row[i0] = sv + pg;
+    }
+}
+
+// kernel_situ_f32 of g*sc and u*sc, where sc is one scale per row (the MUL of the expert scales of the merged gate_up)
+kernel void kernel_situ_scaled_f32(
+        constant ggml_metal_kargs_situ & args,
+        device const char * g,
+        device const char * u,
+        device       char * dst,
+        device const char * sc,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    // each product is rounded as in the separate kernels: no reassociation of the scales, no fma
+#pragma clang fp reassociate(off)
+#pragma METAL fp contract(off)
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+
+    device const float * g_row = (device const float *) (g   + i1*args.nbg1 + i2*args.nbg2);
+    device const float * u_row = (device const float *) (u   + i1*args.nbu1 + i2*args.nbu2);
+    device       float * d_row = (device       float *) (dst + i1*args.nb1  + i2*args.nb2);
+
+    const float sv = *((device const float *) (sc + i1*args.nbs1 + i2*args.nbs2));
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        const float x = g_row[i0]*sv;
+        const float a = args.s1*precise::tanh(args.s0*x);
+        const float b = 1/(1 + exp(-x));
+        const float c = args.s3*precise::tanh(args.s2*(u_row[i0]*sv));
+        d_row[i0] = (a*b)*c;
+    }
+}
+
 template <typename T>
 kernel void kernel_snake(
         constant ggml_metal_kargs_snake & args,
@@ -1008,3 +1100,67 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// one thread busy for a bounded time, see ggml_metal_device_keep_awake
+kernel void kernel_keep_awake(
+        constant uint & n_iter,
+        device   uint * sink) {
+    uint x = 1;
+    for (uint i = 0; i < n_iter; ++i) {
+        x = x*1664525u + 1013904223u;
+    }
+    sink[0] = x;
+}
+
+// nearest E4M3 value of x > 0, ties to even, saturated at 448
+static inline float round_nvfp4_e4m3(float x) {
+    int e;
+    frexp(x, e);
+    // spacing of the 3 mantissa bits, subnormals below 2^-6 share the spacing 2^-9
+    const int s = max(e - 4, -9);
+    return min(ldexp(rint(ldexp(x, -s)), s), 448.0f);
+}
+
+// nearest E2M1 value of x, ties to even, saturated at 6
+static inline float round_nvfp4_e2m1(float x) {
+    const float ax = fabs(x);
+    const float r = ax <= 0.25f ? 0.0f : ax <  0.75f ? 0.5f : ax <= 1.25f ? 1.0f : ax <  1.75f ? 1.5f :
+                    ax <= 2.5f  ? 2.0f : ax <  3.5f  ? 3.0f : ax <= 5.0f  ? 4.0f : 6.0f;
+    return copysign(r, x);
+}
+
+// one thread per group of 16 values
+kernel void kernel_round_nvfp4_f32(
+        constant ggml_metal_kargs_round_nvfp4 & args,
+        device const char * src0,
+        device       char * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tpitg[[thread_position_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    const int64_t ig = (int64_t) tgpig*ntg + tpitg;
+    if (ig >= args.n_groups) {
+        return;
+    }
+
+    const int64_t i0 = (ig % args.n_groups_row)*16;
+    const int64_t ir = ig / args.n_groups_row;
+    const int64_t i1 = ir % args.ne01;
+    const int64_t i2 = (ir / args.ne01) % args.ne02;
+    const int64_t i3 = ir / (args.ne01*args.ne02);
+
+    device const float * x = (device const float *) (src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03) + i0;
+    device       float * y = (device       float *) (dst  + i1*args.nb1  + i2*args.nb2  + i3*args.nb3)  + i0;
+
+    float v[16];
+    float amax = 0.0f;
+    FOR_UNROLL (short j = 0; j < 16; ++j) {
+        v[j] = x[j];
+        amax = max(amax, fabs(v[j]));
+    }
+
+    // precise divisions: fast math would move values across the rounding ties
+    const float scale = round_nvfp4_e4m3(max(precise::divide(amax, 6.0f), 0.001953125f));
+    FOR_UNROLL (short j = 0; j < 16; ++j) {
+        y[j] = round_nvfp4_e2m1(precise::divide(v[j], scale))*scale;
+    }
+}
