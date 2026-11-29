@@ -39,6 +39,8 @@
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
+        case LLM_ARCH_BAILINGMOE2:
+            return new llama_model_bailingmoe2(params);
         case LLM_ARCH_BAILINGMOE3:
             return new llama_model_bailingmoe3(params);
         case LLM_ARCH_CLIP:
@@ -496,6 +498,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
 const char * llm_type_name(llm_type type) {
     switch (type) {
+        case LLM_TYPE_16B_A1B:    return "16B.A1B";
+        case LLM_TYPE_100B_A6B:   return "100B.A6B";
         case LLM_TYPE_7_9B_A1_3B: return "7.9B.A1.3B";
         case LLM_TYPE_124B_A5_1B: return "124B.A5.1B";
         case LLM_TYPE_78B_A3_5B:  return "78B.A3.5B";
@@ -871,8 +875,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn < hparams.n_layer_all);
-    // Qwen 3.5, qwen4exp and bailingmoe3 load their MTP block and skip it, the other archs have none
-    if (hparams.n_layer_nextn > 0 && arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_BAILINGMOE3) {
+    // Qwen 3.5, qwen4exp, bailingmoe2 and bailingmoe3 load their MTP block and skip it, the other archs have none
+    if (hparams.n_layer_nextn > 0 && arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP &&
+            arch != LLM_ARCH_BAILINGMOE2 && arch != LLM_ARCH_BAILINGMOE3) {
         throw std::runtime_error("NextN/MTP layers are not supported");
     }
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
@@ -1804,7 +1809,7 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: n_expert_used         = %u\n",     __func__, hparams.n_expert_used());
         LLAMA_LOG_INFO("%s: n_expert_groups       = %d\n",     __func__, hparams.n_expert_groups);
         LLAMA_LOG_INFO("%s: n_group_used          = %d\n",     __func__, hparams.n_group_used);
-        if (arch == LLM_ARCH_BAILINGMOE3) {
+        if (arch == LLM_ARCH_BAILINGMOE2 || arch == LLM_ARCH_BAILINGMOE3) {
             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
             LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp());
             LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n",     __func__, hparams.n_ff_shexp);
@@ -2381,6 +2386,10 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         // VL files carry mrope sections, but text positions are equal on all axes, so NORM gives the same result
         case LLM_ARCH_BAILINGMOE3:
             return LLAMA_ROPE_TYPE_NORM;
+
+        // Ling 2.0 ropes the first n_rot dims of each head with rotate_half
+        case LLM_ARCH_BAILINGMOE2:
+            return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_KOLIBRI1:
             return LLAMA_ROPE_TYPE_NEOX;

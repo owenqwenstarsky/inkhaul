@@ -11,6 +11,7 @@
 //
 
 enum llm_arch {
+    LLM_ARCH_BAILINGMOE2,
     LLM_ARCH_BAILINGMOE3,
     LLM_ARCH_CLIP,
     LLM_ARCH_DFLASH,
