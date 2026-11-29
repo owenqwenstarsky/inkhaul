@@ -3,12 +3,15 @@
 #include "llama.h"
 
 #include <array>
+#include <bitset>
 #include <cassert>
 #include <cmath>
 
 // bump if necessary
 #define LLAMA_MAX_LAYERS  512
 #define LLAMA_MAX_EXPERTS 1024 // Kimi K3
+#define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
+#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
 
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
@@ -51,7 +54,7 @@ struct llama_hparams {
     // layer il reads the KV cache of layer kv_source_impl[il] (own cache if equal to il)
     std::array<uint32_t, LLAMA_MAX_LAYERS> kv_source_impl;
 
-    // sparse attention (Kolibri-1.1): top-k keys per query, 0 = dense attention
+    // sparse attention (Kolibri-1.1, qwen4exp QSA): top-k keys per query, 0 = dense attention
     uint32_t indexer_top_k = 0;
     // a long context query selects keys only from its indexer_cand_top_k_blocks best blocks of indexer_cand_block_size positions
     uint32_t indexer_cand_block_size   = 0;
@@ -170,6 +173,44 @@ struct llama_hparams {
     float    f_qk_clip         = 0.0f;
     float    f_relative_clip   = 0.0f;
 
+    // sparse attention indexer (qwen4exp QSA), indexer_head_size > 0 only for qwen4exp
+    uint32_t indexer_n_head    = 0;
+    uint32_t indexer_head_size = 0;
+    uint32_t indexer_kpool     = 0; // k-pool size
+    bool     indexer_kpool_select_tail = true;
+    // head-size slots per cached indexer row, the last one holds the pooled key
+    uint32_t indexer_kpool_row = 3;
+    // pools are consecutive cells in sequence order, not runs of consecutive positions
+    bool     indexer_kpool_by_order = false;
+
+    // hyper-connections: number of residual streams
+    uint32_t dsv4_hc_mult = 0;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
+
+    // 0 = full rank
+    uint32_t hc_low_rank = 0;
+
+    uint32_t ple_ngram_size      = 0;
+    uint32_t ple_heads_per_ngram = 0;
+    uint32_t ple_conv_kernel     = 0;
+    uint32_t ple_n_heads         = 0;   // (ngram_size - 1) * heads_per_ngram
+    uint32_t ple_head_dim        = 0;
+    uint32_t ple_eos_token_id    = 0;
+    // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
+    uint32_t ple_image_token_id  = 0;
+    // the id the KV cells record at embedding (image) positions for the n-gram history; LLAMA_TOKEN_NULL = none
+    llama_token ple_embd_token   = LLAMA_TOKEN_NULL;
+    // the file lists PLE layer indices, so this is never a per-layer gguf array and can hold one bit per layer
+    std::bitset<LLAMA_MAX_LAYERS> is_ple_impl;
+    // the hash multipliers reach ~2e13 and have to stay 64-bit
+    std::array<uint64_t, LLAMA_MAX_PLE_NGRAM>  ple_layer_multipliers;
+    // head offsets and vocab sizes are token-space indices; the gather truncates them to int32 anyway
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS>  ple_head_offsets;
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS>  ple_head_vocab_sizes;
+
+    // per-layer input embedding width (PLE row width)
+    uint32_t n_embd_per_layer = 0;
+
     float f_logit_scale    = 0.0f;
 
     // Additional scale factors (Granite/Granite MoE)
@@ -237,6 +278,11 @@ struct llama_hparams {
 
     // whether or not the given layer is recurrent (for hybrid models)
     bool is_recr(uint32_t il) const;
+
+    bool is_ple(uint32_t il) const;
+
+    // PLE conv history: (kernel - 1) * ngram_size columns of hc * n_embd; 0 without a PLE module
+    uint32_t ple_conv_state() const;
 
     uint32_t n_head(uint32_t il = 0) const;
 

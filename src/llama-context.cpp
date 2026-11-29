@@ -52,6 +52,24 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
+    /*.name             =*/ "fused HC pre",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_POST,
+    /*.name             =*/ "fused HC post",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+    /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
+    /*.name             =*/ "fused top-k mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -82,7 +100,7 @@ llama_context::llama_context(
     }
 
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
-    cparams.rs_replay = cparams.n_rs_seq > 0 && (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE);
+    cparams.rs_replay = cparams.n_rs_seq > 0 && (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP);
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
@@ -231,6 +249,14 @@ llama_context::llama_context(
             cparams.auto_fkvr = false;
         }
     }
+
+    // only the hyper-connection and indexer models build these, skip the probes for the others
+    cparams.fused_dsv4_hc_pre  = true;
+    cparams.fused_dsv4_hc_post = true;
+    cparams.auto_fhc           = hparams.dsv4_hc_mult > 0;
+    cparams.fused_top_k_mask   = true;
+    // the qwen4exp indexer only, the Kolibri indexer calls ggml_top_k_mask directly
+    cparams.auto_ftkm          = hparams.indexer_top_k > 0 && hparams.indexer_head_size > 0;
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -602,6 +628,17 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+    }
+
+    if (cparams.auto_fhc) {
+        resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
+        resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
+        cparams.auto_fhc = false;
+    }
+
+    if (cparams.auto_ftkm) {
+        resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
+        cparams.auto_ftkm = false;
     }
 }
 
@@ -4091,7 +4128,7 @@ llama_context * llama_init_from_model(
 
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
-    if (fp8_cache && model->arch == LLM_ARCH_DFLASH) {
+    if (fp8_cache && (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_QWEN4EXP)) {
         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
         return nullptr;
     }

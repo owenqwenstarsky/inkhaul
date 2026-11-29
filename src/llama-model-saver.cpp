@@ -251,19 +251,58 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_VALUE_SCALE,             hparams.f_attn_value_scale);
     add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,          hparams.n_embd_head_k_swa);
     add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,        hparams.n_embd_head_v_swa);
+    // the Kolibri sparse attention keys, qwen4exp writes its indexer keys below
+    const bool kolibri_sparse = hparams.indexer_top_k > 0 && hparams.indexer_head_size == 0;
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-        if (hparams.kv_source(il) != il || hparams.indexer_top_k > 0) {
+        if (hparams.kv_source(il) != il || kolibri_sparse) {
             add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP, hparams.kv_source_impl, true);
             break;
         }
     }
-    if (hparams.indexer_top_k > 0) {
+    if (kolibri_sparse) {
         add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,                  hparams.indexer_top_k);
         add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,                  hparams.is_indexer_full_impl, true);
         add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.indexer_cand_block_size);
         add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.indexer_cand_top_k_blocks);
     }
     add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS,        hparams.is_recr_impl, true);
+    if (hparams.indexer_head_size > 0) {
+        add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,  hparams.indexer_n_head);
+        add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,  hparams.indexer_head_size);
+        add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,       hparams.indexer_top_k);
+    }
+    if (hparams.dsv4_hc_mult > 0) {
+        // the loader requires one compress ratio per layer, including nextn layers
+        add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(
+                hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_all));
+        add_kv(LLM_KV_HYPER_CONNECTION_COUNT,        hparams.dsv4_hc_mult);
+        add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,     hparams.hc_low_rank);
+    }
+    // the PLE group only means anything whole: write all of it or none
+    if (hparams.ple_n_heads > 0) {
+        std::vector<uint32_t> ple_layers;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (hparams.is_ple_impl[il]) {
+                ple_layers.push_back(il);
+            }
+        }
+        add_kv(LLM_KV_PLE_LAYERS,            ple_layers);
+        add_kv(LLM_KV_PLE_NGRAM_SIZE,        hparams.ple_ngram_size);
+        add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,   hparams.ple_heads_per_ngram);
+        add_kv(LLM_KV_PLE_CONV_KERNEL,       hparams.ple_conv_kernel);
+        add_kv(LLM_KV_PLE_EOS_TOKEN_ID,      hparams.ple_eos_token_id);
+        add_kv(LLM_KV_PLE_IMAGE_TOKEN_ID,    hparams.ple_image_token_id);
+        add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
+        add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS, std::vector<uint64_t>(
+                hparams.ple_layer_multipliers.begin(),
+                hparams.ple_layer_multipliers.begin() + hparams.ple_ngram_size));
+        add_kv(LLM_KV_PLE_HEAD_OFFSETS,      std::vector<uint64_t>(
+                hparams.ple_head_offsets.begin(),
+                hparams.ple_head_offsets.begin() + hparams.ple_n_heads));
+        add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,  std::vector<uint64_t>(
+                hparams.ple_head_vocab_sizes.begin(),
+                hparams.ple_head_vocab_sizes.begin() + hparams.ple_n_heads));
+    }
     if (hparams.n_relative > 0) {
         add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,     hparams.n_relative);
         add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,     hparams.n_relative_extent);
@@ -377,6 +416,11 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->cls_b);
     add_tensor(model->cls_out);
     add_tensor(model->cls_out_b);
+    add_tensor(model->per_layer_tok_embd);
+    add_tensor(model->per_layer_tok_embd_s);
+    add_tensor(model->hc_head_norm);
+    add_tensor(model->hc_head_down);
+    add_tensor(model->hc_head_up);
 
     // looped architectures alias physical tensors across cache slots; save each
     // tensor once. a different tensor with an existing name still asserts below

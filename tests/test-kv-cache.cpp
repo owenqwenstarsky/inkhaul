@@ -32,9 +32,9 @@ int main() {
             }
         }, &errors);
 
-        // the DSpark drafter has no FP8 cache
-        {
-            std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_DFLASH, llama_model_default_params()));
+        // the DSpark drafter and qwen4exp (QSA reads the cache directly) have no FP8 cache
+        for (llm_arch arch : { LLM_ARCH_DFLASH, LLM_ARCH_QWEN4EXP }) {
+            std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
             init_model(*model, 1);
 
             for (ggml_type type_k : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {

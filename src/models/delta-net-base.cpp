@@ -129,7 +129,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     }
     cb(hist, "conv_hist", il);
 
-    ggml_tensor * win_cols = inp->rep_cols_r;
+    ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
