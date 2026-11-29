@@ -2220,6 +2220,43 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     };
 
     {
+        // Qwen3.8-Flash-Next: the Qwen3.5 format, the template adds reasoning effort, preserve_thinking and generation blocks
+        auto tst = peg_tester("models/templates/Qwen3.8-Flash-Next.jinja", detailed_debug);
+        tst.specials(qwen3_coder_specials);
+
+        tst.test("I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+
+        tst.test(
+               "I'm\nthinking\n</think>\n\n"
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .chat_template_kwargs({ { "reasoning_effort", "\"low\"" } })
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+    }
+
+    {
         // Qwen3.5 (basically same as Nemotron, but keeping separate tests just in case)
         auto tst = peg_tester("models/templates/Qwen3.5-4B.jinja", detailed_debug);
         tst.specials(qwen3_coder_specials);
@@ -5376,6 +5413,13 @@ static void test_template_generation_prompt() {
     }
 
     {
+        auto tmpls = read_templates("models/templates/Qwen3.8-Flash-Next.jinja");
+        check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
+        check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>\nI'm thinking\n</think>\n\nHello, ");
+        check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>\nI'm");
+    }
+
+    {
         auto tmpls = read_templates("models/templates/Reka-Edge.jinja");
         check(tmpls, basic(),                  "assistant: <think>\n");
         check(tmpls, continuation_content(),   "assistant: <think>\nI'm thinking\n</think>\n\nHello, ");
@@ -5668,6 +5712,7 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
+    assert_supports_effort("models/templates/Qwen3.8-Flash-Next.jinja", true);
 
     auto assert_effort_levels = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -5680,6 +5725,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
     // Kolibri-1.1 falls back to high, so high, xhigh and max render as an unknown level; minimal is an alias of low
     assert_effort_levels("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", { "none", "low", "medium" });
+    assert_effort_levels("models/templates/Qwen3.8-Flash-Next.jinja", { "low", "medium", "xhigh" });
 
     auto assert_effort_rejected = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -5688,6 +5734,55 @@ static void test_reasoning_effort_caps() {
 
     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
     assert_effort_rejected("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", {});
+    assert_effort_rejected("models/templates/Qwen3.8-Flash-Next.jinja", { "minimal", "high", "max" });
+}
+
+// Qwen3.8-Flash-Next: past turns keep their thinking unless preserve_thinking is false, and the effort sets the system text
+static void test_qwen38_template() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/Qwen3.8-Flash-Next.jinja");
+
+    common_chat_msg past = simple_assist_msg("Past answer", "Past thoughts");
+    common_chat_msg user2;
+    user2.role    = "user";
+    user2.content = "Next question";
+
+    auto render = [&](const std::map<std::string, std::string> & kwargs) {
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { message_user, past, user2 };
+        inputs.add_generation_prompt = true;
+        inputs.chat_template_kwargs  = kwargs;
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    // the default keeps the thinking of past turns, and xhigh is the default effort
+    const std::string def = render({});
+    assert_contains(def, "<think>\nPast thoughts\n</think>\n\nPast answer<|im_end|>");
+    assert_contains(def, "Reasoning effort is set to xhigh.");
+
+    const std::string dropped = render({ { "preserve_thinking", "false" } });
+    if (dropped.find("Past thoughts") != std::string::npos) {
+        throw std::runtime_error("preserve_thinking=false kept the thinking of a past turn:\n" + dropped);
+    }
+    assert_contains(dropped, "<|im_start|>assistant\nPast answer<|im_end|>");
+
+    assert_contains(render({ { "reasoning_effort", "\"low\"" } }), "Reasoning effort is set to low.");
+    const std::string medium = render({ { "reasoning_effort", "\"medium\"" } });
+    if (medium.find("Reasoning effort is set to") != std::string::npos) {
+        throw std::runtime_error("medium effort must add no system text:\n" + medium);
+    }
+
+    // the template raises on a level it does not know
+    bool raised = false;
+    try {
+        render({ { "reasoning_effort", "\"high\"" } });
+    } catch (const std::exception &) {
+        raised = true;
+    }
+    if (!raised) {
+        throw std::runtime_error("reasoning_effort=high must be rejected by the template");
+    }
 }
 
 static void test_msg_diffs_compute() {
@@ -5849,6 +5944,7 @@ int main(int argc, char ** argv) {
         test_inkling2_media_blocks();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
+        test_qwen38_template();
         test_prompt_parts();
         test_chat_session();
         test_chat_json_depth();
