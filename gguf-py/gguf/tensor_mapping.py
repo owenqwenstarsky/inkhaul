@@ -129,6 +129,17 @@ class TensorNameMap:
         MODEL_TENSOR.V_ENC_MSFA_NORM: (
             "model.vision_tower.timm_model.msfa.norm", # gemma3n
         ),
+
+        # qwen4exp: the final hyper-connection mixer, in place of the output norm
+        MODEL_TENSOR.HC_HEAD_NORM: (
+            "model.hyper_connection_mixer.hc_norm", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_HEAD_DOWN: (
+            "model.hyper_connection_mixer.input_mix_weight_down", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_HEAD_UP: (
+            "model.hyper_connection_mixer.input_mix_weight_up", # qwen4exp
+        ),
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
@@ -853,6 +864,60 @@ class TensorNameMap:
 
         MODEL_TENSOR.NEXTN_HNORM: (
             "model.layers.{bid}.hnorm",
+        ),
+
+        # qwen4exp hyper-connections
+        MODEL_TENSOR.HC_ATTN_NORM: (
+            "model.layers.{bid}.attn_hyper_connection.hc_norm", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_ATTN_DOWN: (
+            "model.layers.{bid}.attn_hyper_connection.input_mix_weight_down", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_ATTN_UP: (
+            "model.layers.{bid}.attn_hyper_connection.input_mix_weight_up", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_ATTN_INJECT: (
+            "model.layers.{bid}.attn_hyper_connection.block_inject_weight", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_FFN_NORM: (
+            "model.layers.{bid}.mlp_hyper_connection.hc_norm", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_FFN_DOWN: (
+            "model.layers.{bid}.mlp_hyper_connection.input_mix_weight_down", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_FFN_UP: (
+            "model.layers.{bid}.mlp_hyper_connection.input_mix_weight_up", # qwen4exp
+        ),
+        MODEL_TENSOR.HC_FFN_INJECT: (
+            "model.layers.{bid}.mlp_hyper_connection.block_inject_weight", # qwen4exp
+        ),
+
+        # qwen4exp QSA indexer (the converter splits index_qk_proj into q_proj and k_proj)
+        MODEL_TENSOR.INDEXER_Q_NORM: (
+            "model.layers.{bid}.self_attn.indexer.q_layernorm", # qwen4exp
+        ),
+        MODEL_TENSOR.INDEXER_K_NORM: (
+            "model.layers.{bid}.self_attn.indexer.k_layernorm", # qwen4exp
+        ),
+
+        # qwen4exp n-gram embedding
+        MODEL_TENSOR.PLE_KEY: (
+            "model.layers.{bid}.ple.key_proj", # qwen4exp
+        ),
+        MODEL_TENSOR.PLE_VALUE: (
+            "model.layers.{bid}.ple.value_proj", # qwen4exp
+        ),
+        MODEL_TENSOR.PLE_NORM_KEY: (
+            "model.layers.{bid}.ple.norm_key", # qwen4exp
+        ),
+        MODEL_TENSOR.PLE_NORM_QUERY: (
+            "model.layers.{bid}.ple.norm_query", # qwen4exp
+        ),
+        MODEL_TENSOR.PLE_NORM_CONV: (
+            "model.layers.{bid}.ple.norm_conv", # qwen4exp
+        ),
+        MODEL_TENSOR.PLE_CONV1D: (
+            "model.layers.{bid}.ple.conv1d", # qwen4exp
         ),
         ############################################################################
         # TODO: these do not belong to block_mappings_cfg - move them to mappings_cfg
