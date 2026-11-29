@@ -11,6 +11,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
@@ -54,6 +55,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen35(params);
         case LLM_ARCH_QWEN35MOE:
             return new llama_model_qwen35moe(params);
+        case LLM_ARCH_QWEN4EXP:
+            return new llama_model_qwen4exp(params);
         default:
             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
@@ -868,8 +871,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn < hparams.n_layer_all);
-    // Qwen 3.5 and bailingmoe3 load their MTP block and skip it, the other archs have none
-    if (hparams.n_layer_nextn > 0 && arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_BAILINGMOE3) {
+    // Qwen 3.5, qwen4exp and bailingmoe3 load their MTP block and skip it, the other archs have none
+    if (hparams.n_layer_nextn > 0 && arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_BAILINGMOE3) {
         throw std::runtime_error("NextN/MTP layers are not supported");
     }
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
@@ -1348,6 +1351,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
+    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+        LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
+
+        can_prefetch.insert(per_layer_tok_embd);
+    }
+
     if (output && tok_embd &&
             strcmp(output->name, tok_embd->name) == 0 &&
             (output_s || output_in_s)) {
@@ -1573,6 +1582,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
+    }
+
+    if (per_layer_tok_embd_s) {
+        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
     // the LongHaul expert cache reads the experts from the files, bypassing the OS file cache
@@ -1842,6 +1855,25 @@ void llama_model::print_info() const {
             LLAMA_LOG_INFO("%s: n_layer_nextn         = %u (not run)\n", __func__, hparams.n_layer_nextn);
         }
 
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            LLAMA_LOG_INFO("%s: ssm_d_conv            = %u\n",     __func__, hparams.ssm_d_conv);
+            LLAMA_LOG_INFO("%s: ssm_d_inner           = %u\n",     __func__, hparams.ssm_d_inner);
+            LLAMA_LOG_INFO("%s: ssm_d_state           = %u\n",     __func__, hparams.ssm_d_state);
+            LLAMA_LOG_INFO("%s: ssm_dt_rank           = %u\n",     __func__, hparams.ssm_dt_rank);
+            LLAMA_LOG_INFO("%s: ssm_n_group           = %u\n",     __func__, hparams.ssm_n_group);
+            LLAMA_LOG_INFO("%s: n_ff_shexp            = %u\n",     __func__, hparams.n_ff_shexp);
+            LLAMA_LOG_INFO("%s: hc_count              = %u\n",     __func__, hparams.dsv4_hc_mult);
+            LLAMA_LOG_INFO("%s: hc_low_rank           = %u\n",     __func__, hparams.hc_low_rank);
+            LLAMA_LOG_INFO("%s: indexer_n_head        = %u\n",     __func__, hparams.indexer_n_head);
+            LLAMA_LOG_INFO("%s: indexer_head_size     = %u\n",     __func__, hparams.indexer_head_size);
+            LLAMA_LOG_INFO("%s: indexer_top_k         = %u\n",     __func__, hparams.indexer_top_k);
+            LLAMA_LOG_INFO("%s: indexer_kpool         = %u\n",     __func__, hparams.indexer_kpool);
+            LLAMA_LOG_INFO("%s: ple_n_heads           = %u\n",     __func__, hparams.ple_n_heads);
+            LLAMA_LOG_INFO("%s: ple_ngram_size        = %u\n",     __func__, hparams.ple_ngram_size);
+            LLAMA_LOG_INFO("%s: ple_conv_kernel       = %u\n",     __func__, hparams.ple_conv_kernel);
+            LLAMA_LOG_INFO("%s: n_layer_nextn         = %u (not run)\n", __func__, hparams.n_layer_nextn);
+        }
+
         LLAMA_LOG_INFO("%s: model type            = %s\n",     __func__, type_name().c_str());
         if (pimpl->n_elements >= 1e12) {
             LLAMA_LOG_INFO("%s: model params          = %.2f T\n", __func__, pimpl->n_elements*1e-12);
@@ -2045,6 +2077,34 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & /*cparams*/, i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     // Qwen 3.5: each layer has either attention or gated delta net state, the MTP block has neither
     // bailingmoe3: KDA layers keep recurrent state, the other layers an MLA (K-only) cache
+    // qwen4exp: Qwen 3.5 layout plus one indexer key per token for the QSA layers
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        llama_memory_hybrid::layer_filter_cb filter_idx = nullptr;
+        if (hparams.indexer_head_size > 0) {
+            filter_idx = [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
+        }
+
+        return new llama_memory_hybrid_idx(
+            /* model             */ *this,
+            /* no_alloc          */ params.no_alloc,
+            /* attn_type_k       */ params.type_k,
+            /* attn_type_v       */ params.type_v,
+            /* attn_v_trans      */ !cparams.flash_attn,
+            /* attn_kv_size      */ cparams.n_ctx_seq,
+            /* attn_n_swa        */ hparams.n_swa,
+            /* attn_swa_type     */ hparams.swa_type,
+            /* recurrent_type_k  */ GGML_TYPE_F32,
+            /* recurrent_type_v  */ GGML_TYPE_F32,
+            /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+            /* n_seq_max         */ cparams.n_seq_max,
+            /* n_rs_seq          */ cparams.n_rs_seq,
+            /* rs_replay         */ cparams.rs_replay,
+            /* offload           */ cparams.offload_kqv,
+            /* unified           */ cparams.kv_unified,
+            /* filter_attn       */ [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); },
+            /* filter_recr       */ [&](uint32_t il) { return il < hparams.n_layer() &&  hparams.is_recr(il); },
+            /* filter_idx        */ std::move(filter_idx));
+    }
     if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_BAILINGMOE3) {
         return new llama_memory_hybrid(
             /* model             */ *this,
@@ -2306,6 +2366,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         // M-RoPE with interleaved sections
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
             return LLAMA_ROPE_TYPE_IMROPE;
 
         // the dense DSpark backbone uses NeoX RoPE

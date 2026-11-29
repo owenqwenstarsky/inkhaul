@@ -31,6 +31,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Qwen3_5MoeForCausalLM": "qwen",
     "Qwen3_5MoeForConditionalGeneration": "qwen",
     "Qwen3_5TextModel": "qwen",
+    "Qwen4ExpForCausalLM": "qwen4exp",
+    "Qwen4ExpForConditionalGeneration": "qwen4exp",
 }
 
 
@@ -39,6 +41,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "Inkling2LoopForConditionalGeneration": "inkling2",
     "Qwen3_5ForConditionalGeneration": "qwen3vl",
     "Qwen3_5MoeForConditionalGeneration": "qwen3vl",
+    "Qwen4ExpForConditionalGeneration": "qwen4exp",
 }
 
 

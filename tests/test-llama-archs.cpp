@@ -334,8 +334,40 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     // MSA requires one indexer head per GQA (KV) head, unlike the DSA archs where the
     // indexer head count is independent of the main attention head count.
 
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,    uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8));
+        // without this the QSA layers fall back to dense and go uncovered
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_layer, 4));
+
+        // has_cell_ext() needs ple_n_heads here: the indexer cache serializes no ext without it
+        const uint32_t ple_ngram_size      = 3;
+        const uint32_t ple_heads_per_ngram = 2;
+        const uint32_t ple_n_heads         = (ple_ngram_size - 1)*ple_heads_per_ngram;
+        GGML_ASSERT(n_embd % ple_n_heads == 0);
+        const uint32_t ple_head_dim = n_embd/ple_n_heads;
+
+        std::vector<uint64_t> ple_head_offsets(ple_n_heads);
+        std::vector<uint64_t> ple_head_vocab_sizes(ple_n_heads, n_vocab);
+        for (uint32_t h = 0; h < ple_n_heads; h++) {
+            ple_head_offsets[h] = uint64_t(h)*n_vocab;
+        }
+
+        // the PLE history lives in the recurrent cache, so it must sit on a linear attention layer
+        ms.add_kv(LLM_KV_PLE_LAYERS,                 std::vector<uint32_t>({ 0 }));
+        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE,             ple_ngram_size);
+        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        ple_heads_per_ngram);
+        ms.add_kv(LLM_KV_PLE_CONV_KERNEL,            uint32_t(4));
+        ms.add_kv(LLM_KV_PLE_EOS_TOKEN_ID,           uint32_t(0));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, ple_head_dim);
+        ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,      std::vector<uint64_t>({ 1, 3, 5 }));
+        ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,           ple_head_offsets);
+        ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       ple_head_vocab_sizes);
+    }
+
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   uint32_t(64));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   uint32_t(128));
+    // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(128));
 
     // note: using a realistic top-k here makes the results unstable and hard to match between CPU and GPU
     //       a large value makes things deterministic since all data is selected by the indexer
@@ -510,7 +542,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_ROUTER_HIDDEN_SIZE,        n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(4));
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
@@ -560,7 +592,7 @@ static llama_model_ptr get_model(
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
         const std::vector<std::string> & splits = {}, const float * tensor_split = nullptr, const int32_t main_gpu = 0,
-        const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT) {
+        const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT, const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO) {
     GGML_ASSERT((gguf_ctx != nullptr) + (file != nullptr) + !splits.empty() == 1);
     llama_model_params model_params = llama_model_default_params();
     model_params.tp_attn = tp_attn;
@@ -578,6 +610,7 @@ static llama_model_ptr get_model(
     }
     model_params.tensor_split = tensor_split != nullptr ? tensor_split_full.data() : nullptr;
     model_params.main_gpu = main_gpu;
+    model_params.lazy_mode = lazy_mode;
 
     tensor_data_params tensor_params = { seed, stdev };
     std::vector<const char *> split_paths;
@@ -600,8 +633,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t longhaul_cache_size = 0,
         const std::vector<std::string> & splits = {}, const float * tensor_split = nullptr,
-        const int32_t main_gpu = 0, const size_t * longhaul_cache_sizes = nullptr, const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, splits, tensor_split, main_gpu, tp_attn);
+        const int32_t main_gpu = 0, const size_t * longhaul_cache_sizes = nullptr, const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT,
+        const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, splits, tensor_split, main_gpu, tp_attn, lazy_mode);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -790,6 +824,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KOLIBRI1:
             return true;
@@ -1441,13 +1476,30 @@ static void write_longhaul_variant(const std::string & src, const std::string & 
             return;
         }
         gguf_set_val_u32(gguf, llama_arch_kv_name(arch, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
-        const int64_t n_embd = gguf_get_val_u32(gguf, gguf_find_key(gguf, llama_arch_kv_name(arch, LLM_KV_EMBEDDING_LENGTH).c_str()));
-        const struct { const char * name; int64_t ne0; int64_t ne1; } nextn[] = {
+        auto get_u32 = [&](llm_kv kv) -> int64_t {
+            return gguf_get_val_u32(gguf, gguf_find_key(gguf, llama_arch_kv_name(arch, kv).c_str()));
+        };
+        const int64_t n_embd = get_u32(LLM_KV_EMBEDDING_LENGTH);
+        struct nextn_tensor { const char * name; int64_t ne0; int64_t ne1; };
+        std::vector<nextn_tensor> nextn = {
             { "nextn.eh_proj.weight",          2*n_embd, n_embd },
             { "nextn.enorm.weight",            n_embd,   1      },
             { "nextn.hnorm.weight",            n_embd,   1      },
             { "nextn.shared_head_norm.weight", n_embd,   1      },
         };
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            // the qwen4exp MTP block norms and mixes the hc streams
+            const int64_t hc    = get_u32(LLM_KV_HYPER_CONNECTION_COUNT);
+            const int64_t hc_lr = get_u32(LLM_KV_HYPER_CONNECTION_LOW_RANK);
+            nextn = {
+                { "nextn.eh_proj.weight",      2*n_embd,    n_embd      },
+                { "nextn.enorm.weight",        n_embd,      1           },
+                { "nextn.hnorm.weight",        n_embd,      hc          },
+                { "nextn.hc_head_norm.weight", n_embd,      hc          },
+                { "nextn.hc_head_down.weight", hc*n_embd,   hc_lr       },
+                { "nextn.hc_head_up.weight",   hc_lr,       hc*n_embd   },
+            };
+        }
         for (const auto & nt : nextn) {
             ggml_tensor * t = nt.ne1 == 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nt.ne0) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nt.ne0, nt.ne1);
             ggml_set_name(t, (blk_mtp + nt.name).c_str());
@@ -1519,10 +1571,12 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     const longhaul_variant mtp        = { ", MTP block",              false, false, true  };
 
     // type_exps: GGML_TYPE_COUNT is the default F32 experts
+    // indexer_top_k: 0 keeps the fixture's, which selects all pools
     struct arch_variants {
         llm_arch                      arch;
         ggml_type                     type_exps;
         std::vector<longhaul_variant> variants;
+        uint32_t                      indexer_top_k = 0;
     };
     std::vector<arch_variants> archs;
     for (const llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
@@ -1531,6 +1585,10 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
         }
     }
     archs.push_back({ LLM_ARCH_QWEN35MOE, GGML_TYPE_COUNT, { base, split, split_down, mtp } });
+    // the qwen4exp files have separate gate and up experts, the converter merges them
+    archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split, base, split_down, mtp } });
+    // a top-k below the pool count, so the sparse selection runs on the ubatches the cache clamps
+    archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split }, 8 });
 
     bool all_ok = true;
     for (const arch_variants & av : archs) {
@@ -1539,7 +1597,8 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
         if (!arch_matches(arch_filter, arch)) {
             continue;
         }
-        const std::string name = std::string(llama_arch_name(arch)) + (type_exps == GGML_TYPE_COUNT ? "" : std::string(" ") + ggml_type_name(type_exps));
+        const std::string name = std::string(llama_arch_name(arch)) + (type_exps == GGML_TYPE_COUNT ? "" : std::string(" ") + ggml_type_name(type_exps)) +
+            (av.indexer_top_k == 0 ? "" : ", top-k " + std::to_string(av.indexer_top_k));
         if (gpu == nullptr) {
             LOG("LongHaul %s: SKIP (no GPU)\n", name.c_str());
             continue;
@@ -1549,6 +1608,9 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, n_layer_min);
             gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(), n_expert);
             gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(), n_expert_used);
+            if (av.indexer_top_k != 0) {
+                gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), av.indexer_top_k);
+            }
             if (type_exps != GGML_TYPE_COUNT) {
                 // quantized experts need rows that are a multiple of the block size
                 gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_FEED_FORWARD_LENGTH).c_str(), 64);
@@ -1639,9 +1701,10 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             // n_expert_used slots cut the ubatch to 1 token, 5 slots to 2 tokens, n_expert slots hold one layer, 512 MiB all experts
             // the slots are per group, the default number of I/O threads except for the cases that name one
             struct cache_case {
-                std::string  name;
-                size_t       size;
-                const char * io_threads; // LLAMA_LONGHAUL_IO_THREADS, nullptr = default
+                std::string     name;
+                size_t          size;
+                const char *    io_threads; // LLAMA_LONGHAUL_IO_THREADS, nullptr = default
+                llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO;
             };
             const size_t size_min = cache_size(n_expert_used);
             std::vector<cache_case> cases = {
@@ -1653,6 +1716,10 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             if (&v == &av.variants.front()) {
                 cases.push_back({ std::to_string(n_expert_used) + " slots, 1 I/O thread", size_min, "1" });
                 cases.push_back({ std::to_string(n_expert) + " slots, 16 I/O threads", cache_size(n_expert), "16" });
+                if (arch == LLM_ARCH_QWEN4EXP) {
+                    // the PLE table read on demand from the same mapping as the experts
+                    cases.push_back({ std::to_string(n_expert_used) + " slots, lazy PLE", size_min, nullptr, LLAMA_LAZY_MODE_ON });
+                }
             }
             for (const cache_case & cc : cases) {
                 const uint32_t n_ubatch_exp = get_expected_ubatch(groups, n_expert, n_expert_used, alignment, cc.size);
@@ -1663,7 +1730,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 bool ok = true;
                 std::string detail;
                 try {
-                    auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, { gpu }, LLAMA_SPLIT_MODE_LAYER, nullptr, cc.size);
+                    auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, { gpu }, LLAMA_SPLIT_MODE_LAYER, nullptr, cc.size, {}, nullptr, 0, nullptr, LLAMA_TP_ATTN_SPLIT, cc.lazy_mode);
                     const uint32_t n_ubatch = llama_n_ubatch(model_and_ctx.second.get());
                     if (n_ubatch != n_ubatch_exp) {
                         ok = false;
@@ -2244,6 +2311,277 @@ static int test_longhaul_bailingmoe3(const std::string & arch_filter, const size
 
         std::filesystem::remove(path);
     }
+    return all_ok ? 0 : 1;
+}
+
+// the qwen4exp weight pairs that read the same input, and the merged tensor the converter writes for them: the a rows, then the b rows
+static const struct { const char * a; const char * b; const char * merged; } QWEN4EXP_MERGES[] = {
+    { "attn_qkv",     "attn_gate",      "attn_qkv_gate"       },
+    { "ssm_beta",     "ssm_alpha",      "ssm_beta_alpha"      },
+    { "hc_attn_down", "hc_attn_inject", "hc_attn_down_inject" },
+    { "hc_ffn_down",  "hc_ffn_inject",  "hc_ffn_down_inject"  },
+};
+
+// splits "blk.N.base.suffix" into "blk.N.", "base" and "suffix", false for other names
+static bool split_blk_name(const std::string & name, std::string & prefix, std::string & base, std::string & suffix) {
+    if (name.rfind("blk.", 0) != 0) {
+        return false;
+    }
+    const size_t p0 = name.find('.', 4);
+    const size_t p1 = p0 == std::string::npos ? p0 : name.find('.', p0 + 1);
+    if (p1 == std::string::npos) {
+        return false;
+    }
+    prefix = name.substr(0, p0 + 1);
+    base   = name.substr(p0 + 1, p1 - p0 - 1);
+    suffix = name.substr(p1 + 1);
+    return true;
+}
+
+// a qwen4exp file without the scales of the weight pairs, as the merged form cannot keep a scale per half
+// merge: each pair as its merged tensor
+static void write_qwen4exp_pairs(const std::string & src, const std::string & dst, bool merge) {
+    gguf_file in(src);
+    auto edit = [](gguf_context *, ggml_context *) {};
+    auto map = [&](ggml_context * ctx, ggml_tensor * t, std::vector<ggml_tensor *> & out) {
+        std::string prefix;
+        std::string base;
+        std::string suffix;
+        if (!split_blk_name(t->name, prefix, base, suffix)) {
+            out.push_back(t);
+            return;
+        }
+        for (const auto & m : QWEN4EXP_MERGES) {
+            if (base != m.a && base != m.b) {
+                continue;
+            }
+            if (suffix != "weight") {
+                return;
+            }
+            if (!merge) {
+                out.push_back(t);
+                return;
+            }
+            if (base == m.b) {
+                return; // written with a
+            }
+            const ggml_tensor * b = ggml_get_tensor(in.ctx.get(), (prefix + m.b + ".weight").c_str());
+            GGML_ASSERT(b != nullptr && b->type == t->type && b->ne[0] == t->ne[0] && ggml_is_contiguous(t) && ggml_is_contiguous(b));
+            GGML_ASSERT(ggml_n_dims(t) == 2 && ggml_n_dims(b) == 2);
+            ggml_tensor * merged = ggml_new_tensor_2d(ctx, t->type, t->ne[0], t->ne[1] + b->ne[1]);
+            ggml_set_name(merged, (prefix + m.merged + ".weight").c_str());
+            memcpy(merged->data, t->data, ggml_nbytes(t));
+            memcpy((char *) merged->data + ggml_nbytes(t), b->data, ggml_nbytes(b));
+            out.push_back(merged);
+            return;
+        }
+        out.push_back(t);
+    };
+    rewrite_gguf(src, dst, edit, map);
+}
+
+// writes a model as 2 split files with the PLE table alone in the second one, and the table again as an unnumbered file (ple_path)
+static std::vector<std::string> write_ple_splits(const std::string & path, const std::string & ple_path) {
+    gguf_file in(path);
+    const uint16_t n_split = 2;
+    std::vector<gguf_context_ptr> outs;
+    std::vector<std::string> paths;
+    for (uint16_t i = 0; i < n_split; i++) {
+        char split_path[512];
+        llama_split_path(split_path, sizeof(split_path), path.c_str(), i, n_split);
+        paths.emplace_back(split_path);
+        outs.emplace_back(gguf_init_empty());
+        if (i == 0) {
+            gguf_set_kv(outs[i].get(), in.gguf.get());
+        }
+        gguf_set_val_u16(outs[i].get(), "split.no",            i);
+        gguf_set_val_u16(outs[i].get(), "split.count",         n_split);
+        gguf_set_val_i32(outs[i].get(), "split.tensors.count", gguf_get_n_tensors(in.gguf.get()));
+    }
+    gguf_context_ptr ple(gguf_init_empty());
+    for (ggml_tensor * t : in.tensors()) {
+        const bool is_ple = strcmp(t->name, "per_layer_token_embd.weight") == 0;
+        gguf_add_tensor(outs[is_ple ? 1 : 0].get(), t);
+        if (is_ple) {
+            gguf_add_tensor(ple.get(), t);
+        }
+    }
+    for (uint16_t i = 0; i < n_split; i++) {
+        GGML_ASSERT(gguf_write_to_file(outs[i].get(), paths[i].c_str(), false));
+    }
+    GGML_ASSERT(gguf_write_to_file(ple.get(), ple_path.c_str(), false));
+    return paths;
+}
+
+// qwen4exp: the file forms and load paths of the model must give the same logits, and a small indexer top-k must not depend on the ubatch split
+static int test_qwen4exp(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    if (!arch_matches(arch_filter, arch)) {
+        return 0;
+    }
+    std::vector<ggml_backend_dev_t> devs;
+    if (ggml_backend_dev_t gpu = get_gpu(target_backend, nullptr)) {
+        devs.push_back(gpu);
+    }
+    const std::string dev_name = devs.empty() ? "CPU" : ggml_backend_dev_name(devs[0]);
+    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+
+    bool all_ok = true;
+    auto report = [&](const char * name, const std::vector<float> & ref, const std::function<std::vector<float>()> & get) {
+        bool ok = true;
+        std::string detail;
+        try {
+            const double nmse_val = nmse(ref, get());
+            char buf[32];
+            snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
+            detail = buf;
+            ok = nmse_val <= 1e-4;
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        LOG("qwen4exp %s (%s): %s (%s)\n", name, dev_name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    };
+    auto logits_file = [&](const std::string & path, llama_lazy_mode lazy_mode) {
+        FILE * file = fopen(path.c_str(), "rb");
+        GGML_ASSERT(file != nullptr);
+        std::vector<float> res;
+        try {
+            auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 0, {}, nullptr, 0, nullptr, LLAMA_TP_ATTN_SPLIT, lazy_mode);
+            res = get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens);
+        } catch (...) {
+            fclose(file);
+            throw;
+        }
+        fclose(file);
+        return res;
+    };
+
+    // the files: separate pairs (the reference), merged pairs, and the PLE table in its own file
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    const std::string path_saved = get_tmp_gguf_path();
+    {
+        llama_model_ptr model_cpu = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_model_save_with_meta(model_cpu.get(), gguf_ctx.get(), path_saved.c_str());
+    }
+    const std::string path_sep    = get_tmp_gguf_path();
+    const std::string path_merged = get_tmp_gguf_path();
+    const std::string path_ple    = get_tmp_gguf_path();
+    write_qwen4exp_pairs(path_saved, path_sep,    false);
+    write_qwen4exp_pairs(path_saved, path_merged, true);
+    std::filesystem::remove(path_saved);
+    const std::vector<std::string> splits = write_ple_splits(path_sep, path_ple);
+
+    std::vector<float> logits_ref;
+    try {
+        logits_ref = logits_file(path_sep, LLAMA_LAZY_MODE_OFF);
+    } catch (const std::exception & err) {
+        LOG("qwen4exp reference (%s): FAIL (%s)\n", dev_name.c_str(), err.what());
+        all_ok = false;
+    }
+    if (!logits_ref.empty()) {
+        report("merged weights",  logits_ref, [&]() { return logits_file(path_merged, LLAMA_LAZY_MODE_OFF); });
+        report("lazy PLE table",  logits_ref, [&]() { return logits_file(path_sep,    LLAMA_LAZY_MODE_ON);  });
+        auto logits_splits = [&](const std::vector<std::string> & paths) {
+            auto model_and_ctx = get_model_and_ctx(nullptr, nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 0, paths, nullptr, 0, nullptr, LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_ON);
+            return get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens);
+        };
+        report("PLE table in split 2",            logits_ref, [&]() { return logits_splits(splits); });
+        report("external PLE table",              logits_ref, [&]() { return logits_splits({ splits[0], splits[1], path_ple }); });
+        std::filesystem::remove(splits[1]);
+        report("external PLE table, no split 2",  logits_ref, [&]() { return logits_splits({ splits[0], path_ple }); });
+    }
+    for (const std::string & path : { path_sep, path_merged, path_ple, splits[0], splits[1] }) {
+        std::filesystem::remove(path);
+    }
+
+    // embd rows (an image) have no token id, so the PLE hash uses ple.image_token_id for them
+    // with the key the chunked and the mixed batch agree, the rows before the embd span do not change,
+    // and the embd span and the rows after it differ from the file without the key (EOS)
+    {
+        const int32_t img_tok = 7;
+        gguf_context_ptr gguf_img = get_gguf_ctx(arch, true);
+        gguf_set_val_u32(gguf_img.get(), llama_arch_kv_name(arch, LLM_KV_PLE_IMAGE_TOKEN_ID).c_str(), img_tok);
+        bool ok = true;
+        std::string detail;
+        try {
+            auto mc_eos = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, devs);
+            auto mc_img = get_model_and_ctx(gguf_img.get(), nullptr, seed, stdev, devs);
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mc_img.first.get()));
+            std::vector<float> embd((size_t) llama_model_n_embd_inp(mc_img.first.get())*tokens.size()/4);
+            std::mt19937 gen(seed);
+            std::normal_distribution<float> dis(0.0f, stdev);
+            for (float & v : embd) {
+                v = dis(gen);
+            }
+            std::vector<float> l_eos, l_img, l_img_mixed;
+            if (get_logits_mixed(mc_eos.first.get(), mc_eos.second.get(), tokens, embd, false, l_eos)       != 0 ||
+                get_logits_mixed(mc_img.first.get(), mc_img.second.get(), tokens, embd, false, l_img)       != 0 ||
+                get_logits_mixed(mc_img.first.get(), mc_img.second.get(), tokens, embd, true,  l_img_mixed) != 0) {
+                throw std::runtime_error("failed to decode the embd batch");
+            }
+            const size_t n_pre = (size_t) (tokens.size()/4)*n_vocab;
+            const std::vector<float> pre_eos(l_eos.begin(), l_eos.begin() + n_pre);
+            const std::vector<float> pre_img(l_img.begin(), l_img.begin() + n_pre);
+            const std::vector<float> post_eos(l_eos.begin() + n_pre, l_eos.end());
+            const std::vector<float> post_img(l_img.begin() + n_pre, l_img.end());
+            const double nmse_mixed = nmse(l_img, l_img_mixed);
+            const double nmse_pre   = nmse(pre_eos, pre_img);
+            const double nmse_post  = nmse(post_eos, post_img);
+            char buf[96];
+            snprintf(buf, sizeof(buf), "mixed NMSE %.2e, before %.2e, after vs EOS %.2e", nmse_mixed, nmse_pre, nmse_post);
+            detail = buf;
+            ok = nmse_mixed <= 1e-4 && nmse_pre <= 1e-12 && nmse_post > 1e-6;
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        LOG("qwen4exp image token id (%s): %s (%s)\n", dev_name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    }
+
+    // a top-k below the pool count, so the indexer drops pools: one ubatch per 64 tokens vs. a prompt and then steps of 1 to 3 tokens
+    // with the random weights the sparse selection moves the logits by 1e-11 to 1e-5 NMSE, which only the CPU resolves:
+    // there the steps match to about 1e-13, so the check is strict and the dense logits must differ by 100x that noise,
+    // on the GPU it only catches gross errors
+    {
+        gguf_context_ptr gguf_topk = get_gguf_ctx(arch, true);
+        gguf_set_val_u32(gguf_topk.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+        std::vector<std::vector<ggml_backend_dev_t>> devs_topk = { {} };
+        if (!devs.empty()) {
+            devs_topk.push_back(devs);
+        }
+        for (const auto & dt : devs_topk) {
+            const bool cpu = dt.empty();
+            const double thold = cpu ? 1e-12 : 1e-4;
+            const char * name = cpu ? "CPU" : ggml_backend_dev_name(dt[0]);
+            bool ok = true;
+            std::string detail;
+            try {
+                auto model_and_ctx = get_model_and_ctx(gguf_topk.get(), nullptr, seed, stdev, dt);
+                const std::vector<float> logits_batch = get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens);
+                const double nmse_steps = nmse(logits_batch, get_logits_steps(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens, 40));
+                char buf[64];
+                snprintf(buf, sizeof(buf), "steps NMSE %.2e", nmse_steps);
+                detail = buf;
+                ok = nmse_steps <= thold;
+                if (cpu) {
+                    auto model_and_ctx_dense = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dt);
+                    const double nmse_dense = nmse(logits_batch, get_logits(model_and_ctx_dense.first.get(), model_and_ctx_dense.second.get(), tokens));
+                    snprintf(buf, sizeof(buf), ", dense NMSE %.2e", nmse_dense);
+                    detail += buf;
+                    ok = ok && nmse_dense > std::max(thold, 1e2*nmse_steps);
+                }
+            } catch (const std::exception & err) {
+                ok = false;
+                detail = err.what();
+            }
+            LOG("qwen4exp top-k 8, steps vs. ubatches (%s): %s (%s)\n", name, ok ? "OK" : "FAIL", detail.c_str());
+            all_ok = all_ok && ok;
+        }
+    }
+
     return all_ok ? 0 : 1;
 }
 
@@ -4085,7 +4423,8 @@ int main(int argc, char ** argv) {
         ret = test_longhaul(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul_bailingmoe3(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
-        return test_state_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_state_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        return test_qwen4exp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;

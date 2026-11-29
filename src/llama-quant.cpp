@@ -307,6 +307,10 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // do not quantize the small conv1d weights of the gated delta net (qwen35)
     quantize &= name.find("ssm_conv1d") == std::string::npos;
 
+    // qwen4exp: the indexer picks the attended blocks, so keep its projections accurate
+    quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
+    quantize &= name.find("indexer.q_proj.weight") == std::string::npos;
+
     // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         quantize &= name.find("_conv.weight")         == std::string::npos;

@@ -5,7 +5,7 @@ llama.cpp supports multimodal input via `libmtmd`. These tools support this feat
 - [llama-server](../tools/server/README.md) via OpenAI-compatible `/chat/completions` API
 - [llama-mtmd-cli](../tools/mtmd/README.md), for testing and development
 
-This fork keeps two encoders: `inkling2v`, the vision encoder of Inkling 2, and `qwen3vl_merger`, the vision encoder of Qwen 3.5 / 3.6. Both take **image** input. They do not take audio input, and Qwen video input is not supported.
+This fork keeps two encoders: `inkling2v`, the vision encoder of Inkling 2, and `qwen3vl_merger`, the vision encoder of Qwen 3.5 / 3.6 and Qwen3.8-Flash-Next. Both take **image** input. They do not take audio input, and Qwen video input is not supported.
 
 Ling-3.2-air runs as a text model only: its vision encoder (`ling3vl`) is not in this fork, and `--mmproj` files for it do not load.
 
@@ -32,12 +32,15 @@ Replace `(tool_name)` with the name of binary you want to use, for example `llam
 
 # Qwen 3.6 35B-A3B and its mmproj file
 (tool_name) -hf ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M
+
+# Qwen3.8-Flash-Next and its mmproj file
+(tool_name) -hf ggml-org/Qwen3.8-Flash-Next-GGUF:Q8_0 -lhc 4G
 ```
 
 The file names above are examples. Use the names of the files you have.
 
-Inkling 2 and Qwen 3.5 / 3.6 use Jinja chat templates. `llama-mtmd-cli` does not enable Jinja by default, so add `--jinja` there.
+Inkling 2, Qwen 3.5 / 3.6 and Qwen3.8-Flash-Next use Jinja chat templates. `llama-mtmd-cli` does not enable Jinja by default, so add `--jinja` there.
 
 ## Converting the mmproj file
 
-`convert_hf_to_gguf.py` with the `--mmproj` flag writes the projector of an Inkling 2 checkpoint (`Inkling2ForConditionalGeneration` or `Inkling2LoopForConditionalGeneration`, `inkling2v`) or a Qwen 3.5 / 3.6 checkpoint (`Qwen3_5ForConditionalGeneration` or `Qwen3_5MoeForConditionalGeneration`, `qwen3vl_merger`) to its own GGUF file.
+`convert_hf_to_gguf.py` with the `--mmproj` flag writes the projector of an Inkling 2 checkpoint (`Inkling2ForConditionalGeneration` or `Inkling2LoopForConditionalGeneration`, `inkling2v`) or a Qwen 3.5 / 3.6 or Qwen3.8-Flash-Next checkpoint (`Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForConditionalGeneration` or `Qwen4ExpForConditionalGeneration`, `qwen3vl_merger`) to its own GGUF file.
