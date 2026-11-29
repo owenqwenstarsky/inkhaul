@@ -4,7 +4,7 @@ Goal: run [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Ne
 
 Constraints: the model is not downloaded or run. All checks are code-level tests that run in memory (random tiny models, synthetic conversions) plus the existing Metal test binaries. GGUF headers and HF config files may be read over HTTP (no weights). Commits follow AGENTS.md (`Assisted-by:` trailer, each one approved by you, nothing pushed).
 
-Status: plan only (2026-11-25). Nothing implemented.
+Status: implemented (Phases 0-6, 2026-11-28), not committed. No real model was run. See section 10a for what changed from this plan and what is left.
 
 Reference trees:
 - Upstream: `ca45ee8` (last upstream commit merged into master). It has full `qwen4exp` support: `src/models/qwen4exp.cpp` (1513 lines), `src/llama-memory-hybrid-idx.{h,cpp}` (237 + 1003), `conversion/qwen4exp.py` (259).
@@ -308,6 +308,29 @@ Experts are plain resident tensors in this phase.
 - `docs/multimodal.md`: the mmproj line. `docs/function-calling.md`: the template.
 - `docs/development/HOWTO-add-model.md`, if it lists the fork's archs.
 - This file: status, deviations, follow-ups.
+
+---
+
+## 10a. Implementation notes (changes from the plan)
+
+- **Tokenizer (Phase 0 step 2).** The HF `tokenizer.json` hash matches the existing `qwen35` entry. `convert_hf_to_gguf_update.py` is unchanged.
+- **`n_embd_out` stays `n_embd`.** Upstream sets `n_embd_out_impl = hc * n_embd`, but `t_embd` is `[n_embd, T]`, so `--embeddings` with no pooling would read past the end of the tensor (upstream has the same bug). The fork has no MTP, so it keeps the default width.
+- **`t_h_nextn` is not set.** It feeds only MTP. With it null, `llama-context` skips the copy, so `embeddings_nextn` is safe. `crop_before/after_nextn` are kept.
+- **Fused HC probe scope.** `auto_fhc` is on only when `dsv4_hc_mult > 0` (Qwen3.8 and DeepSeek-V4), not for every model as upstream, so the logs of the other archs do not change. HC comb is not ported (D6).
+- **Model saver.** It writes `ple.image_token_id` (0 means none) and the model-level tensors `per_layer_tok_embd` (and its scale) and `output_hc_*`, so a saved `qwen4exp` model reloads.
+- **Python tests.** They are in a new `tests/test_conversion_qwen4exp.py`, not in `tests/test_conversion_fp8.py`. The synthetic checkpoint has 3 PLE shards and 45-bit hash constants. The names are checked against the tensor names of the ggml-org GGUF header. `TestQwen4ExpPleScale` is ported without the `ple_only` / `no_ple` cases, because the converter options for a PLE-only or a PLE-less file are not ported.
+- **gguf-py.** `MODEL_TENSORS[QWEN4EXP]` has no `NEXTN_*` entries, as the converter writes no MTP tensors.
+- **Top-k check.** The sparse selection moves the logits of the random test model by only 1e-11 to 1e-5 NMSE. The steps vs. ubatches check is strict (1e-12) on the CPU only, and there the dense logits must differ by more than 100x the measured steps NMSE (35 seeds pass). On the GPU the limit is 1e-4.
+- **Image rows (Phase 5).** `test_qwen4exp` decodes a batch with embd rows on a model with `ple.image_token_id` set: chunked and mixed batches agree, the rows before the embd span do not change, and the later rows differ from the EOS fallback. `test-mtmd-impl` encodes a `qwen3vl_merger` mmproj with a 2560-wide projection and no deepstack on the CPU and Metal.
+- **Merge with master (Kolibri 1.1).** Kolibri also reads `attention.indexer.top_k` into `hparams.indexer_top_k`, so both archs share that field. `indexer_head_size > 0` marks qwen4exp: the top-k mask probe (`auto_ftkm`) and the saver's qwen4exp indexer keys use it, and the saver's Kolibri sparse attention keys require `indexer_head_size == 0`.
+- **README.** The quick start uses the unsloth UD-Q4_K_XL file with `-lhc 4G -c 65536`. The lazy mode flag is `-lzm, --lazy-mode` (default `auto`), not `--lazy`.
+
+Follow-ups:
+- Compare a few tokens of a real file with the HF reference (QSA, PLE and HC numerics are only checked for self-consistency).
+- Decide on the PLE abort for tokens shared by several sequences (kept as upstream, see section 12).
+- Port the converter options for a PLE-only and a PLE-less GGUF, with their tests.
+- Run the tests on CUDA.
+- `test-llama-context` with `GGML_SCHED_DEBUG_REALLOC=1` (as ctest runs it) aborts on the qwen4exp test model in `case_multi_seq_split_replay` ("unexpected graph reallocation"): the reserved compute buffers are too small for that replay. Without the debug flag all cases pass. Master fails the same ctest on `bailingmoe3` (`case_state_restore_failure`).
 
 ---
 
