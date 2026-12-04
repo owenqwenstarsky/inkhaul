@@ -11586,6 +11586,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 21, true)); // Qwen4-35B-A3B
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
@@ -11602,6 +11603,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 21, true, true)); // Qwen4-35B-A3B
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true));  // Qwen4-35B-A3B decode
+    // the BF16 HC weights of the Qwen4-35B-A3B files: [down | inject] reads 4 streams of 2048, up writes them back
+    for (int64_t n_tokens : {1, 21}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260,  n_tokens, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 8192, n_tokens, 256,  {1, 1}, {1, 1}));
+    }
 
     test_cases.emplace_back(new test_round_nvfp4());
     test_cases.emplace_back(new test_round_nvfp4({128, 12, 7, 2}, true));
@@ -11693,6 +11701,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // many rows of a wide table, as a per-layer embedding lookup does
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, 160, 100000, 32768, 1, 1, false));
+    // the Qwen4-35B-A3B n-gram table types, rows of 128
+    for (ggml_type type : {GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_get_rows(type, 128, 100000, 16,   1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type, 128, 100000, 4096, 1, 1, false));
+    }
     // past the fused dequant GEMM's column limit the reordered weight goes through the conversion kernels
     for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
@@ -14722,6 +14735,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens));       // DeepSeek-V4-Flash
         test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens, true)); // synthetic, no gated model uses this width
         test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, n_tokens, true)); // Qwen4-Exp (Qwen3.8-Flash-Next)
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, n_tokens, true)); // Qwen4-35B-A3B
     }
 
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
@@ -14729,6 +14743,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(4096, n_tokens));             // DeepSeek-V4-Flash
         test_cases.emplace_back(new test_dsv4_hc_post(7168, n_tokens));             // DeepSeek-V4-Pro
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true)); // Qwen4-35B-A3B
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
     }
 

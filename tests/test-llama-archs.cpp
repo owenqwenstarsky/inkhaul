@@ -576,6 +576,28 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     return ret;
 }
 
+// the ratios of the real qwen4exp files (Qwen3.8-Flash-Next, Qwen4-35B-A3B): 16 PLE heads of n_embd/16 (n-gram 3, 8 heads per n-gram), HC rank n_embd/8
+static void set_qwen4exp_real_ratios(gguf_context * gguf) {
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    kv_writer ms(arch, gguf);
+    const uint32_t n_embd  = gguf_get_val_u32(gguf, gguf_find_key(gguf, llama_arch_kv_name(arch, LLM_KV_EMBEDDING_LENGTH).c_str()));
+    const uint32_t n_vocab = gguf_get_val_u32(gguf, gguf_find_key(gguf, llama_arch_kv_name(arch, LLM_KV_VOCAB_SIZE).c_str()));
+
+    const uint32_t ple_heads_per_ngram = 8;
+    const uint32_t ple_n_heads         = (3 - 1)*ple_heads_per_ngram;
+    GGML_ASSERT(n_embd % ple_n_heads == 0);
+    std::vector<uint64_t> ple_head_offsets(ple_n_heads);
+    std::vector<uint64_t> ple_head_vocab_sizes(ple_n_heads, n_vocab);
+    for (uint32_t h = 0; h < ple_n_heads; h++) {
+        ple_head_offsets[h] = uint64_t(h)*n_vocab;
+    }
+    ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        ple_heads_per_ngram);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, n_embd/ple_n_heads);
+    ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,           ple_head_offsets);
+    ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       ple_head_vocab_sizes);
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,  n_embd/8);
+}
+
 static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/) {
     return true;
 }
@@ -824,7 +846,6 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_QWEN35MOE:
-        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KOLIBRI1:
             return true;
@@ -838,6 +859,8 @@ static bool moe_implemented(const llm_arch arch) {
         return true;
     }
     switch (arch) {
+        case LLM_ARCH_QWEN4EXP: // dense FFN layers when expert_count is 0
+            return true;
         default:
             return false;
     }
@@ -1562,8 +1585,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     ggml_backend_dev_t gpu2 = get_gpu(nullptr, gpu);
 
     const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
-    const uint32_t n_expert      = 16;
-    const uint32_t n_expert_used = 2;
+    const uint32_t n_expert = 16;
 
     const longhaul_variant base       = { "",                         false, false, false };
     const longhaul_variant split      = { ", gate/up split",          true,  false, false };
@@ -1572,11 +1594,14 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
 
     // type_exps: GGML_TYPE_COUNT is the default F32 experts
     // indexer_top_k: 0 keeps the fixture's, which selects all pools
+    // real_ratios: the qwen4exp PLE and HC ratios of the real files (set_qwen4exp_real_ratios)
     struct arch_variants {
         llm_arch                      arch;
         ggml_type                     type_exps;
         std::vector<longhaul_variant> variants;
         uint32_t                      indexer_top_k = 0;
+        uint32_t                      n_expert_used = 2;
+        bool                          real_ratios   = false;
     };
     std::vector<arch_variants> archs;
     for (const llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
@@ -1589,16 +1614,20 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split, base, split_down, mtp } });
     // a top-k below the pool count, so the sparse selection runs on the ubatches the cache clamps
     archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split }, 8 });
+    // the Qwen4-35B-A3B Q4_K_M layout: real ratios, 8 experts used, and the down experts of some layers in another type
+    archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split, split_down }, 0, 8, true });
 
     bool all_ok = true;
     for (const arch_variants & av : archs) {
-        const llm_arch  arch      = av.arch;
-        const ggml_type type_exps = av.type_exps;
+        const llm_arch  arch          = av.arch;
+        const ggml_type type_exps     = av.type_exps;
+        const uint32_t  n_expert_used = av.n_expert_used;
         if (!arch_matches(arch_filter, arch)) {
             continue;
         }
         const std::string name = std::string(llama_arch_name(arch)) + (type_exps == GGML_TYPE_COUNT ? "" : std::string(" ") + ggml_type_name(type_exps)) +
-            (av.indexer_top_k == 0 ? "" : ", top-k " + std::to_string(av.indexer_top_k));
+            (av.indexer_top_k == 0 ? "" : ", top-k " + std::to_string(av.indexer_top_k)) +
+            (av.real_ratios ? ", real ratios, " + std::to_string(n_expert_used) + " used" : "");
         if (gpu == nullptr) {
             LOG("LongHaul %s: SKIP (no GPU)\n", name.c_str());
             continue;
@@ -1610,6 +1639,9 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(), n_expert_used);
             if (av.indexer_top_k != 0) {
                 gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), av.indexer_top_k);
+            }
+            if (av.real_ratios) {
+                set_qwen4exp_real_ratios(gguf_ctx.get());
             }
             if (type_exps != GGML_TYPE_COUNT) {
                 // quantized experts need rows that are a multiple of the block size
@@ -1707,9 +1739,11 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO;
             };
             const size_t size_min = cache_size(n_expert_used);
+            // 5 slots for 2 experts used, at most one layer less one slot
+            const int32_t n_slots_mid = std::min<int32_t>(2*n_expert_used + 1, n_expert - 1);
             std::vector<cache_case> cases = {
-                { std::to_string(n_expert_used) + " slots", size_min,             nullptr },
-                { "5 slots",                                cache_size(5),        nullptr },
+                { std::to_string(n_expert_used) + " slots", size_min,                 nullptr },
+                { std::to_string(n_slots_mid) + " slots",   cache_size(n_slots_mid),  nullptr },
                 { std::to_string(n_expert) + " slots",      cache_size(n_expert), nullptr },
                 { "512 MiB",                                512ull*1024*1024,     nullptr },
             };
@@ -1753,8 +1787,8 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             }
 
             if (gpu2 != nullptr) {
-                all_ok = test_longhaul_two_gpus(label, path, seed, stdev, gpu, gpu2, cache_size(5), tokens, logits_ref) && all_ok;
-                all_ok = test_longhaul_expert_split(label, path, seed, stdev, gpu, gpu2, cache_size(5), size_min, tokens, logits_ref) && all_ok;
+                all_ok = test_longhaul_two_gpus(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
+                all_ok = test_longhaul_expert_split(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), size_min, tokens, logits_ref) && all_ok;
             }
 
             // a cache that cannot hold the experts of one token, no cache without the test hook, and no GPU are errors
@@ -2580,6 +2614,87 @@ static int test_qwen4exp(const std::string & arch_filter, const size_t seed, con
             LOG("qwen4exp top-k 8, steps vs. ubatches (%s): %s (%s)\n", name, ok ? "OK" : "FAIL", detail.c_str());
             all_ok = all_ok && ok;
         }
+    }
+
+    // the ratios of the real files, 8 of 16 experts used: the device must match the CPU, and a prompt then steps must match one ubatch per 64 tokens
+    {
+        gguf_context_ptr gguf_real = get_gguf_ctx(arch, true);
+        set_qwen4exp_real_ratios(gguf_real.get());
+        gguf_set_val_u32(gguf_real.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(), 16);
+        gguf_set_val_u32(gguf_real.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(), 8);
+        bool ok = true;
+        std::string detail;
+        try {
+            auto mc_cpu = get_model_and_ctx(gguf_real.get(), nullptr, seed, stdev, {});
+            const std::vector<float> logits_cpu = get_logits(mc_cpu.first.get(), mc_cpu.second.get(), tokens);
+            const double nmse_steps = nmse(logits_cpu, get_logits_steps(mc_cpu.first.get(), mc_cpu.second.get(), tokens, 40));
+            char buf[64];
+            snprintf(buf, sizeof(buf), "steps NMSE %.2e", nmse_steps);
+            detail = buf;
+            ok = nmse_steps <= 1e-8;
+            if (!devs.empty()) {
+                auto mc_dev = get_model_and_ctx(gguf_real.get(), nullptr, seed, stdev, devs);
+                const double nmse_dev = nmse(logits_cpu, get_logits(mc_dev.first.get(), mc_dev.second.get(), tokens));
+                snprintf(buf, sizeof(buf), ", vs. CPU NMSE %.2e", nmse_dev);
+                detail += buf;
+                ok = ok && nmse_dev <= 1e-4;
+            }
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        LOG("qwen4exp real ratios (%s): %s (%s)\n", dev_name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    }
+
+    // a dense file (expert_count 0) has no experts on disk: with a cache size it gets no LongHaul tensors and the same logits as without it
+    if (!devs.empty()) {
+        bool ok = true;
+        std::string detail;
+        const std::string path_dense = get_tmp_gguf_path();
+        const std::string path_moe   = get_tmp_gguf_path();
+        try {
+            for (const auto & [path, moe] : { std::make_pair(path_dense, false), std::make_pair(path_moe, true) }) {
+                gguf_context_ptr g = get_gguf_ctx(arch, moe);
+                llama_model_ptr model_cpu = get_model(g.get(), nullptr, seed, stdev, {});
+                llama_model_save_with_meta(model_cpu.get(), g.get(), path.c_str());
+            }
+            auto load = [&](const std::string & path, size_t cache_size) {
+                FILE * file = fopen(path.c_str(), "rb");
+                GGML_ASSERT(file != nullptr);
+                try {
+                    auto res = get_model_and_ctx(nullptr, file, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, cache_size);
+                    fclose(file);
+                    return res;
+                } catch (...) {
+                    fclose(file);
+                    throw;
+                }
+            };
+            const size_t cache_size = 512u*1024*1024;
+            auto mc_moe = load(path_moe, cache_size);
+            if (!llama_model_has_longhaul(mc_moe.first.get())) {
+                throw std::runtime_error("the MoE file has no LongHaul tensors");
+            }
+            auto mc_dense = load(path_dense, cache_size);
+            if (llama_model_has_longhaul(mc_dense.first.get())) {
+                throw std::runtime_error("the dense file has LongHaul tensors");
+            }
+            const std::vector<float> logits_cache = get_logits(mc_dense.first.get(), mc_dense.second.get(), tokens);
+            auto mc_plain = load(path_dense, 0);
+            const double nmse_val = nmse(get_logits(mc_plain.first.get(), mc_plain.second.get(), tokens), logits_cache);
+            char buf[32];
+            snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
+            detail = buf;
+            ok = nmse_val == 0.0;
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        std::filesystem::remove(path_dense);
+        std::filesystem::remove(path_moe);
+        LOG("qwen4exp dense, no experts on disk (%s): %s (%s)\n", dev_name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
     }
 
     return all_ok ? 0 : 1;

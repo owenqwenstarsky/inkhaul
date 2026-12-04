@@ -140,6 +140,9 @@ endfunction()
 llama_build(test-tokenizer-0.cpp)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35          LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
 
+# writes its own tiny vocab, so it needs no vocab file
+llama_build_and_test(test-vocab-qwen4.cpp  LABEL behavior  LINK llama)
+
 if (LLAMA_LLGUIDANCE)
     # takes a vocab-only GGUF as its argument
     llama_build(test-grammar-llguidance.cpp)
