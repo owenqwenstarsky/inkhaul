@@ -160,6 +160,9 @@ static const struct { const char * match; tensor_filler fill; } TENSOR_FILLERS[]
     { "rope_factors", fill_rope_factors },
 };
 
+// scales the up experts, so that the inputs of the down projection exceed the range the amax scaling leaves alone, see test_longhaul_flint
+static float g_up_exps_scale = 1.0f;
+
 static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     const tensor_data_params & params = *(const tensor_data_params *) userdata;
 
@@ -173,6 +176,11 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 
     std::vector<float> tmp(ggml_nelements(tensor));
     fill(tmp, tensor->name, params);
+    if (g_up_exps_scale != 1.0f && strstr(tensor->name, "ffn_up_exps") != nullptr) {
+        for (float & v : tmp) {
+            v *= g_up_exps_scale;
+        }
+    }
 
     if (tensor->type == GGML_TYPE_F32) {
         ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
@@ -286,11 +294,17 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 8;
         n_ff    = 192;
         n_layer = 8; // see the layer layout below
+    } else if (arch == LLM_ARCH_FLINT) {
+        n_head  = 4;
+        n_ff    = 192;
+        n_layer = 4; // the dense lead layer, then MoE layers
     }
 
     uint32_t n_head_kv = n_head;
     if (arch == LLM_ARCH_KOLIBRI1) {
         n_head_kv = 2; // 4 routing heads in the first KV head
+    } else if (arch == LLM_ARCH_FLINT) {
+        n_head_kv = 2;
     }
     n_layer = std::max(n_layer, n_layer_min);
     n_ff    = std::max(n_ff, n_ff_min);
@@ -482,6 +496,17 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   uint32_t(4));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, uint32_t(8));
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, false);
+    }
+
+    if (arch == LLM_ARCH_FLINT) {
+        // even layers: full attention without RoPE, odd layers: sliding window with RoPE, as bool arrays like the converter writes
+        std::vector<uint8_t> odd(n_layer);
+        for (uint32_t il = 0; il < n_layer; il++) {
+            odd[il] = il % 2;
+        }
+        gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, odd.data(), odd.size());
+        gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_ROPE_PATTERN).c_str(), GGUF_TYPE_BOOL, odd.data(), odd.size());
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
     }
 
     // dummy tokenizer: token ids are derived from fixed-size chunks and detokenized as hex ids
@@ -849,6 +874,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_FLINT:
             return true;
         default:
             return false;
@@ -5017,6 +5043,277 @@ static int test_longhaul_kolibri1(const std::string & arch_filter, const size_t 
     return all_ok ? 0 : 1;
 }
 
+// LongHaul with flint: a dense lead layer, a shared expert, full attention layers without RoPE, sliding layers with sinks
+// and the amax scaling of the down projection; a prompt of 400 tokens (window 32), then steps of 1 to 3 tokens
+// the logits must match the in-memory model
+static int test_longhaul_flint(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const llm_arch arch = LLM_ARCH_FLINT;
+    if (!arch_matches(arch_filter, arch)) {
+        return 0;
+    }
+    ggml_backend_dev_t gpu = get_gpu(target_backend, nullptr);
+
+    const uint32_t n_prompt = 400;
+    const uint32_t n_ctx    = 512;
+    const std::vector<llama_token> tokens = get_tokens(n_prompt + 20, 128, seed);
+    // more experts than used per token, so that the small caches evict
+    const uint32_t n_expert      = 16;
+    const uint32_t n_expert_used = 2;
+
+    struct variant {
+        ggml_type type_exps; // GGML_TYPE_COUNT: the default F32 experts
+        bool      mixed;     // the last layer keeps F32 experts, a group of its own in the cache
+        ggml_type type_kv;
+    };
+    const std::vector<variant> variants = {
+        { GGML_TYPE_COUNT, false, GGML_TYPE_F16  },
+        { GGML_TYPE_Q8_0,  true,  GGML_TYPE_F16  },
+        { GGML_TYPE_NVFP4, true,  GGML_TYPE_F16  },
+        { GGML_TYPE_COUNT, false, GGML_TYPE_Q8_0 },
+    };
+
+    bool all_ok = true;
+    for (const variant & v : variants) {
+        // with stdev 0.1 the inputs of the down projection stay far below 1024 and the amax scale is 1
+        // NVFP4 keeps the scale of 1: with the experts dominating the logits its NMSE reaches 3e-5
+        g_up_exps_scale = v.type_exps == GGML_TYPE_NVFP4 ? 1.0f : 1e5f;
+        std::string name = llama_arch_name(arch);
+        if (v.type_exps != GGML_TYPE_COUNT) {
+            name += std::string(" ") + ggml_type_name(v.type_exps);
+        }
+        if (v.mixed) {
+            name += " + F32";
+        }
+        if (v.type_kv != GGML_TYPE_F16) {
+            name += std::string(", KV ") + ggml_type_name(v.type_kv);
+        }
+        if (gpu == nullptr) {
+            LOG("LongHaul %s: SKIP (no GPU)\n", name.c_str());
+            continue;
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_CONTEXT_LENGTH).c_str(),     n_ctx);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(),      n_expert);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(), n_expert_used);
+
+        const uint32_t n_layer = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT).c_str()));
+        const uint32_t n_dense = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_LEADING_DENSE_BLOCK_COUNT).c_str()));
+
+        if (v.type_exps != GGML_TYPE_COUNT) {
+            // quantized experts need rows that are a multiple of the block size
+            gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_FEED_FORWARD_LENGTH).c_str(), 64);
+            for (uint32_t il = n_dense; il < n_layer; il++) {
+                if (v.mixed && il == n_layer - 1) {
+                    continue;
+                }
+                for (const char * e : { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" }) {
+                    ggml_tensor t;
+                    memset(&t, 0, sizeof(ggml_tensor));
+                    t.type = v.type_exps;
+                    ggml_format_name(&t, "blk.%" PRIu32 ".%s.weight", il, e);
+                    gguf_add_tensor(gguf_ctx.get(), &t);
+                }
+            }
+        }
+
+        const std::string path = get_tmp_gguf_path();
+        {
+            llama_model_ptr model_cpu = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+            llama_model_save_with_meta(model_cpu.get(), gguf_ctx.get(), path.c_str());
+        }
+
+        uint32_t n_expert_file = 0;
+        const std::vector<expert_group> groups = get_expert_groups(path, arch, n_expert_file);
+        GGML_ASSERT(n_expert_file == n_expert);
+        GGML_ASSERT(groups.size() == (v.mixed ? 2u : 1u));
+        const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(gpu));
+        auto cache_size = [&](int32_t n_slots) { return get_cache_size(groups, n_expert, n_expert_used, alignment, n_slots); };
+        auto reserve    = [&](uint32_t n_ubatch) { return get_reserve(groups, n_expert, n_expert_used, alignment, n_ubatch); };
+
+        std::vector<float> logits_ref;
+        try {
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { gpu });
+            llama_context_ptr lctx = get_ctx(model.get(), 0, v.type_kv, 1, false);
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            logits_ref = get_logits(model.get(), lctx.get(), tokens);
+        } catch (const std::exception & err) {
+            LOG("LongHaul %s, reference: FAIL (%s)\n", name.c_str(), err.what());
+            all_ok = false;
+            std::filesystem::remove(path);
+            continue;
+        }
+
+        // the smallest cache cuts the ubatch to 1 token, 5 slots to 2 tokens, 512 MiB holds all experts
+        // amax off: LLAMA_MOE_AMAX_SKIP, the scale is a power of two, so the logits must not change
+        struct cache_case {
+            const char * name;
+            size_t       size;
+            bool         amax_skip;
+        };
+        std::vector<cache_case> cases = {
+            { "reserve(1)",          reserve(1),       false },
+            { "5 slots",             cache_size(5),    false },
+            { "512 MiB",             512ull*1024*1024, false },
+            { "5 slots, amax off",   cache_size(5),    true  },
+        };
+        if (v.type_kv != GGML_TYPE_F16) {
+            cases = { { "5 slots", cache_size(5), false } };
+        } else if (v.type_exps != GGML_TYPE_COUNT) {
+            cases.pop_back();
+        }
+        for (const cache_case & cc : cases) {
+            const uint32_t n_ubatch_exp = get_expected_ubatch(groups, n_expert, n_expert_used, alignment, cc.size);
+            FILE * file = fopen(path.c_str(), "rb");
+            GGML_ASSERT(file != nullptr);
+            bool ok = true;
+            std::string detail;
+            if (cc.amax_skip) {
+                set_env("LLAMA_MOE_AMAX_SKIP", "1");
+            }
+            try {
+                llama_model_ptr model = get_model(nullptr, file, seed, stdev, { gpu });
+                llama_context_ptr lctx = get_ctx(model.get(), cc.size, v.type_kv, 1, false);
+                if (!lctx) {
+                    throw std::runtime_error("failed to create llama context");
+                }
+                const uint32_t n_ubatch = llama_n_ubatch(lctx.get());
+                if (n_ubatch != n_ubatch_exp) {
+                    ok = false;
+                    detail = "n_ubatch = " + std::to_string(n_ubatch) + ", expected " + std::to_string(n_ubatch_exp);
+                }
+                const std::vector<float> logits = get_logits(model.get(), lctx.get(), tokens);
+                // also the steps after the prompt
+                const double nmse_val = std::max(nmse(logits_ref, logits),
+                    nmse(logits_ref, get_logits_steps(model.get(), lctx.get(), tokens, n_prompt)));
+                char buf[32];
+                snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
+                detail += detail.empty() ? buf : std::string(", ") + buf;
+                ok = ok && nmse_val <= 1e-4;
+            } catch (const std::exception & err) {
+                ok = false;
+                detail = err.what();
+            }
+            set_env("LLAMA_MOE_AMAX_SKIP", nullptr);
+            fclose(file);
+            LOG("LongHaul %s, cache %s: %s (%s)\n", name.c_str(), cc.name, ok ? "OK" : "FAIL", detail.c_str());
+            all_ok = all_ok && ok;
+        }
+
+        if (v.mixed && v.type_exps == GGML_TYPE_Q8_0) {
+            // below the reserve of one token, the error names the smallest cache
+            bool failed = false;
+            const std::string log = capture_log([&]() {
+                FILE * file = fopen(path.c_str(), "rb");
+                GGML_ASSERT(file != nullptr);
+                try {
+                    llama_model_ptr model = get_model(nullptr, file, seed, stdev, { gpu });
+                    failed = get_ctx(model.get(), reserve(1) - 1, v.type_kv, 1, false) == nullptr;
+                } catch (const std::exception &) {
+                    failed = true;
+                }
+                fclose(file);
+            });
+            char min_str[64];
+            snprintf(min_str, sizeof(min_str), "use at least %.0f MiB", std::ceil(reserve(1)/1024.0/1024.0));
+            const bool ok = failed && log.find(min_str) != std::string::npos;
+            LOG("LongHaul %s, cache below reserve(1): %s\n", name.c_str(), ok ? "OK" : "FAIL (no error or no minimum)");
+            all_ok = all_ok && ok;
+        }
+
+        std::filesystem::remove(path);
+    }
+    g_up_exps_scale = 1.0f;
+    return all_ok ? 0 : 1;
+}
+
+// the flint pre-tokenizer splits words at case changes, and its turn tokens end the generation, as the eog_token_ids of the files
+// a BPE vocab with the merge "t U": the qwen2 pre-tokenizer keeps "getUser" in one word and merges it, flint splits it before "U"
+static int test_vocab_flint(const std::string & arch_filter) {
+    const llm_arch arch = LLM_ARCH_FLINT;
+    if (!arch_matches(arch_filter, arch)) {
+        return 0;
+    }
+    const std::vector<std::string> specials = { "<|end_of_text|>", "<|user|>", "<|observation|>", "<|developer|>", "<|assistant|>", "<|system|>" };
+    const std::vector<std::string> normal   = { "g", "e", "t", "U", "s", "r", "tU", "\u010a" }; // U+010A: the byte-level newline
+    std::vector<std::string> tokens = specials;
+    tokens.insert(tokens.end(), normal.begin(), normal.end());
+    std::vector<int32_t> types(specials.size(), LLAMA_TOKEN_TYPE_CONTROL);
+    types.resize(tokens.size(), LLAMA_TOKEN_TYPE_NORMAL);
+    const llama_token id_tU = std::find(tokens.begin(), tokens.end(), "tU") - tokens.begin();
+
+    struct result {
+        std::vector<llama_token> ids;
+        std::vector<bool>        eog;
+    };
+    auto load = [&](const char * pre) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        gguf_context * ctx = gguf_ctx.get();
+        GGML_ASSERT(gguf_remove_key(ctx, "tokenizer.ggml.scores") >= 0);
+        gguf_set_val_u32(ctx, llama_arch_kv_name(arch, LLM_KV_VOCAB_SIZE).c_str(), tokens.size());
+        gguf_set_val_str(ctx, "tokenizer.ggml.model", "gpt2");
+        gguf_set_val_str(ctx, "tokenizer.ggml.pre", pre);
+        std::vector<const char *> strs;
+        for (const std::string & t : tokens) {
+            strs.push_back(t.c_str());
+        }
+        gguf_set_arr_str(ctx, "tokenizer.ggml.tokens", strs.data(), strs.size());
+        gguf_set_arr_data(ctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+        const char * merges[] = { "t U" };
+        gguf_set_arr_str(ctx, "tokenizer.ggml.merges", merges, 1);
+        gguf_set_val_u32(ctx, "tokenizer.ggml.bos_token_id", 0);
+        gguf_set_val_u32(ctx, "tokenizer.ggml.eos_token_id", 0);
+        gguf_set_val_bool(ctx, "tokenizer.ggml.add_bos_token", false);
+
+        const std::string path = get_tmp_gguf_path();
+        GGML_ASSERT(gguf_write_to_file(ctx, path.c_str(), true));
+        llama_model_params params = llama_model_default_params();
+        params.vocab_only = true;
+        llama_model_ptr model(llama_model_load_from_file(path.c_str(), params));
+        std::filesystem::remove(path);
+        if (!model) {
+            throw std::runtime_error(std::string("failed to load the vocab with pre-tokenizer ") + pre);
+        }
+        const llama_vocab * vocab = llama_model_get_vocab(model.get());
+        result res;
+        const std::string text = "getUser";
+        res.ids.resize(text.size());
+        const int32_t n = llama_tokenize(vocab, text.c_str(), text.size(), res.ids.data(), res.ids.size(), false, false);
+        GGML_ASSERT(n > 0);
+        res.ids.resize(n);
+        for (llama_token id = 0; id < (llama_token) specials.size(); id++) {
+            res.eog.push_back(llama_vocab_is_eog(vocab, id));
+        }
+        return res;
+    };
+
+    bool ok = true;
+    std::string detail;
+    try {
+        const result flint = load("flint");
+        const result qwen2 = load("qwen2");
+        // <|end_of_text|>, <|user|>, <|observation|>, <|developer|>; not <|assistant|> nor <|system|>
+        const std::vector<bool> eog_flint = { true, true, true, true, false, false };
+        const std::vector<bool> eog_qwen2 = { true, false, false, false, false, false };
+        if (flint.eog != eog_flint || qwen2.eog != eog_qwen2) {
+            ok = false;
+            detail += " wrong EOG tokens;";
+        }
+        const bool merged_flint = std::find(flint.ids.begin(), flint.ids.end(), id_tU) != flint.ids.end();
+        const bool merged_qwen2 = std::find(qwen2.ids.begin(), qwen2.ids.end(), id_tU) != qwen2.ids.end();
+        if (merged_flint || !merged_qwen2 || flint.ids.size() != 7) {
+            ok = false;
+            detail += " no case split;";
+        }
+    } catch (const std::exception & err) {
+        ok = false;
+        detail = err.what();
+    }
+    LOG("Vocab flint: %s%s\n", ok ? "OK" : "FAIL", detail.c_str());
+    return ok ? 0 : 1;
+}
+
 // the state of a sequence of kolibri1, with layers that read the K/V of another layer, restored in a new context
 // must give the same logits as the context that decoded the prefix; the prefix is long enough for the pool of blocks
 static int test_state_kolibri1(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
@@ -5205,6 +5502,8 @@ int main(int argc, char ** argv) {
         ret = test_longhaul(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul_bailingmoe3(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_longhaul_flint(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_vocab_flint(arch_filter) != 0 ? 1 : ret;
         ret = test_state_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_qwen4exp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         return test_qwen4exp_mtp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;

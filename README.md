@@ -1,7 +1,7 @@
-# llama.cpp (Inkling 2 Mini, Qwen 3.5 / 3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ling-3.2-air and Kolibri 1.1 + LongHaul fork)
+# llama.cpp (Inkling 2 Mini, Qwen 3.5 / 3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ling-3.2-air, Kolibri 1.1 and Flint v1.1 + LongHaul fork)
 
 > [!NOTE]
-> This is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) trimmed to run [Inkling 2 Mini](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF) (arch `inkling2_loop`), Qwen 3.5 / 3.6 (archs `qwen35` and `qwen35moe`, text and images), [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (arch `qwen4exp`, text and images), [Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) (arch `bailingmoe3`, text only) and [Kolibri 1.1](https://huggingface.co/Aleph-Alpha/Kolibri-1.1) (arch `kolibri1`, also Kolibri 1, text only) with LongHaul on Apple Silicon Macs (Metal) and on NVIDIA GPUs (CUDA, Linux and Windows on x86_64).
+> This is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) trimmed to run [Inkling 2 Mini](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF) (arch `inkling2_loop`), Qwen 3.5 / 3.6 (archs `qwen35` and `qwen35moe`, text and images), [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (arch `qwen4exp`, text and images), [Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) (arch `bailingmoe3`, text only), [Kolibri 1.1](https://huggingface.co/Aleph-Alpha/Kolibri-1.1) (arch `kolibri1`, also Kolibri 1, text only) and [Flint v1.1](https://huggingface.co/unsloth/flint-v1.1-GGUF) (arch `flint`, text only) with LongHaul on Apple Silicon Macs (Metal) and on NVIDIA GPUs (CUDA, Linux and Windows on x86_64).
 > LongHaul keeps the MoE experts on disk and holds the recently used ones in a fixed-size GPU memory cache, so the model runs with less memory than the model file needs.
 > Set the cache size with `-lhc, --longhaul-cache` (default: `512M`). See [docs/longhaul.md](docs/longhaul.md) for how it works and how to size the cache.
 >
@@ -43,6 +43,9 @@ The binaries are in `build/bin`. Then:
 # Kolibri 1.1 (78B, 384 experts per layer, sparse attention) with a 2 GiB expert cache
 ./build/bin/llama-cli -hf Aleph-Alpha/Kolibri-1.1-GGUF:Q4_K_M -lhc 2G
 
+# Flint v1.1 (40B, 256 experts per layer, sliding-window attention) with a 4 GiB expert cache
+./build/bin/llama-server -hf unsloth/flint-v1.1-GGUF:UD-Q4_K_XL -lhc 4G
+
 # Qwen3.8-Flash-Next (180B, 512 experts per layer, a 29 GB n-gram table read on demand) with a 4 GiB expert cache and a 64k context
 ./build/bin/llama-server -hf unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL -lhc 4G -c 65536
 
@@ -55,6 +58,8 @@ The Qwen MTP (multi-token prediction) block drafts tokens only for `qwen4exp` mo
 Ling-3.2-air reads about 1 GB from disk per generated token when no expert is cached, so a fast SSD and a larger cache help more than for Inkling. See [docs/longhaul.md](docs/longhaul.md#sizing-for-ling-32-air) for the cache sizes.
 
 Kolibri 1.1 reads about 650 MiB per generated token when no expert is cached. Its IQ1 / IQ2 files have many expert layouts, which makes prompt processing slow with LongHaul, so prefer the Q4_K_M file. With several parallel sequences, pass `--kv-unified`. See [docs/longhaul.md](docs/longhaul.md#sizing-for-kolibri-11) for the cache sizes.
+
+Flint v1.1 reads about 540 MB per generated token when no expert is cached. Its tool calls (`<tool_call>name<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`) and `<think>` blocks are parsed, and a `developer` message keeps its own `<|developer|>` turn. See [docs/longhaul.md](docs/longhaul.md#sizing-for-flint-v11) for the cache sizes.
 
 Qwen3.8-Flash-Next reads about 1.4 GiB (unsloth UD-Q4_K_XL) to 2.3 GiB (ggml-org Q8_0) from disk per generated token when no expert is cached. Its n-gram embedding table stays in the file and is read on demand (`-lzm, --lazy-mode auto`, the default). On a 24 GB Mac, the resident weights (about 5.5 GB), a 4 GiB cache and a 64k context (about 2 GiB of KV and indexer cache) leave the rest of the memory to the page cache. Use `-c 32768` or a smaller cache if memory is tight. See [docs/longhaul.md](docs/longhaul.md#sizing-for-qwen38-flash-next) for the cache sizes.
 

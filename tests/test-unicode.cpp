@@ -82,6 +82,24 @@ int main() {
         success = false;
     }
 
+    // \p{Lu} and \p{Ll} must split on case, expected output from HF tokenizers
+    const std::vector<std::string> regex_exprs_case = {
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    };
+    const std::vector<std::string> expected_case = {
+        "get", "User", "By", "ID", " HTTPServer", " \xc3\x80" "bc", "D\xc3\x89" "f", " stra\xc3\x9f" "e", "\xc3\x96" "l",
+    };
+    const auto actual_case = unicode_regex_split("getUserByID HTTPServer \xc3\x80" "bcD\xc3\x89" "f stra\xc3\x9f" "e\xc3\x96" "l", regex_exprs_case, false);
+
+    if (actual_case != expected_case) {
+        fprintf(stderr, "unexpected case split:");
+        for (const auto & piece : actual_case) {
+            fprintf(stderr, " [%s]", piece.c_str());
+        }
+        fprintf(stderr, "\n");
+        success = false;
+    }
+
     // LLAMA_VOCAB_PRE_TYPE_BAILINGMOE (Ling), the expected splits come from the pre-tokenizer of the Ling-3.2-air HF tokenizer
     const std::vector<std::string> regex_bailingmoe = {
         "'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
@@ -170,6 +188,53 @@ int main() {
         const auto pieces = unicode_regex_split(test.text, regex_qwen2, false);
         if (pieces != test.expected) {
             fprintf(stderr, "unexpected qwen2 split of \"%s\":", test.text.c_str());
+            for (const auto & piece : pieces) {
+                fprintf(stderr, " [%s]", piece.c_str());
+            }
+            fprintf(stderr, "\n");
+            success = false;
+        }
+    }
+
+    // LLAMA_VOCAB_PRE_TYPE_FLINT, the expected splits come from the pre-tokenizer of the Flint 1.1 HF tokenizer
+    const std::vector<std::string> regex_flint = {
+        "\\p{N}{1,3}",
+        "[\344\270\200-\351\276\245\343\201\200-\343\202\237\343\202\240-\343\203\277]+",
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    };
+    const struct {
+        std::string text;
+        std::vector<std::string> expected;
+    } flint_tests[] = {
+        { "getUserByID HTTPServer parseJSONResponse XMLHttpRequest", { "get", "User", "By", "ID", " HTTPServer", " parse", "JSONResponse", " XMLHttp", "Request" } },
+        { "Hello world", { "Hello", " world" } },
+        { " Hello  world ", { " Hello", " ", " world", " " } },
+        { "I've been 'told he's there, 'RE you sure? 'M not sure I'll make it, 'D you like some tea? We'Ve a'lL", { "I've", " been", " '", "told", " he's", " there", ",", " '", "RE", " you", " sure", "?", " '", "M", " not", " sure", " I'll", " make", " it", ",", " '", "D", " you", " like", " some", " tea", "?", " We'Ve", " a'lL" } },
+        { "3 33 333 3333 3.14 1,000,000 x2y22z222", { "3", " ", "33", " ", "333", " ", "333", "3", " ", "3", ".", "14", " ", "1", ",", "000", ",", "000", " x", "2", "y", "22", "z", "222" } },
+        { "line one\nline two\r\n\n  indented\ttab", { "line", " one", "\n", "line", " two", "\r\n\n", " ", " indented", "\ttab" } },
+        { "foo!!! bar??? (baz) [qux] {x} a->b a=>b", { "foo", "!!!", " bar", "???", " (", "baz", ")", " [", "qux", "]", " {", "x", "}", " a", "->", "b", " a", "=>", "b" } },
+        { "def f(x):\n    return x**2  # comment\n", { "def", " f", "(x", "):\n", "   ", " return", " x", "**", "2", " ", " #", " comment", "\n" } },
+        { "if (a && b) { return arr[i] + 1; }\n\n\n    }", { "if", " (", "a", " &&", " b", ")", " {", " return", " arr", "[i", "]", " +", " ", "1", ";", " }\n\n\n", "   ", " }" } },
+        { "<think>ok</think><tool_call>get_weather<arg_key>city</arg_key>", { "<think", ">ok", "</", "think", "><", "tool", "_call", ">get", "_weather", "<arg", "_key", ">city", "</", "arg", "_key", ">" } },
+        { "\346\210\221\346\203\263\345\234\250apple\345\267\245\344\275\2341314151\345\244\251\357\275\236", { "\346\210\221\346\203\263\345\234\250", "apple", "\345\267\245\344\275\234", "131", "415", "1", "\345\244\251", "\357\275\236" } },
+        { "\343\201\223\343\202\223\343\201\253\343\201\241\343\201\257\344\270\226\347\225\214 \343\202\253\343\202\277\343\202\253\343\203\212\343\203\206\343\202\271\343\203\210 \346\227\245\346\234\254\350\252\236ABC\343\203\206\343\202\271\343\203\210", { "\343\201\223\343\202\223\343\201\253\343\201\241\343\201\257\344\270\226\347\225\214", " ", "\343\202\253\343\202\277\343\202\253\343\203\212\343\203\206\343\202\271\343\203\210", " ", "\346\227\245\346\234\254\350\252\236", "ABC", "\343\203\206\343\202\271\343\203\210" } },
+        { "\354\225\210\353\205\225\355\225\230\354\204\270\354\232\224 \354\204\270\352\263\204 Hangul", { "\354\225\210\353\205\225\355\225\230\354\204\270\354\232\224", " \354\204\270\352\263\204", " Hangul" } },
+        { "\320\275\320\265\321\211\320\276 \320\275\320\260 \320\221\321\212\320\273\320\263\320\260\321\200\321\201\320\272\320\270 \320\237\321\200\320\270\320\262\320\265\321\202\320\234\320\270\321\200", { "\320\275\320\265\321\211\320\276", " \320\275\320\260", " \320\221\321\212\320\273\320\263\320\260\321\200\321\201\320\272\320\270", " \320\237\321\200\320\270\320\262\320\265\321\202", "\320\234\320\270\321\200" } },
+        { "\303\204\303\226\303\234 \303\244\303\266\303\274 \303\237 caf\303\251 \303\200bcD\303\211f stra\303\237e\303\226l", { "\303\204\303\226\303\234", " \303\244\303\266\303\274", " \303\237", " caf\303\251", " \303\200bc", "D\303\211f", " stra\303\237e", "\303\226l" } },
+        { "\340\244\250\340\244\256\340\244\270\340\245\215\340\244\244\340\245\207 \340\244\246\340\245\201\340\244\250\340\244\277\340\244\257\340\244\276", { "\340\244\250\340\244\256\340\244\270\340\245\215\340\244\244\340\245\207", " \340\244\246\340\245\201\340\244\250\340\244\277\340\244\257\340\244\276" } },
+        { "\331\205\330\261\330\255\330\250\330\247 \330\250\330\247\331\204\330\271\330\247\331\204\331\205", { "\331\205\330\261\330\255\330\250\330\247", " \330\250\330\247\331\204\330\271\330\247\331\204\331\205" } },
+        { "\360\237\232\200 (normal) \360\237\230\266\342\200\215\360\237\214\253\357\270\217 \342\234\205 \360\237\246\231\360\237\246\231", { "\360\237\232\200", " (", "normal", ")", " \360\237\230\266", "\342\200\215", "\360\237\214\253\357\270\217", " \342\234\205", " \360\237\246\231\360\237\246\231" } },
+        { "   \n\n   x", { "   \n\n", "  ", " x" } },
+        { "...\n\n---\n", { "...\n\n", "---\n" } },
+        { "a-b_c.d/e\\f", { "a", "-b", "_c", ".d", "/e", "\\f" } },
+        { "path/to/file.py:42: error: Name 'foo' is not defined  [name-defined]", { "path", "/to", "/file", ".py", ":", "42", ":", " error", ":", " Name", " '", "foo", "'", " is", " not", " defined", " ", " [", "name", "-defined", "]" } },
+        { "\307\205ungla \307\204UNGLA \312\260aspirated", { "\307\205ungla", " \307\204UNGLA", " \312\260aspirated" } },
+        { "  \t  \n \302\240 nbsp\343\200\200ideographic", { "  \t  \n", " \302\240", " nbsp", "\343\200\200ideographic" } },
+    };
+    for (const auto & test : flint_tests) {
+        const auto pieces = unicode_regex_split(test.text, regex_flint, false);
+        if (pieces != test.expected) {
+            fprintf(stderr, "unexpected flint split of \"%s\":", test.text.c_str());
             for (const auto & piece : pieces) {
                 fprintf(stderr, " [%s]", piece.c_str());
             }
