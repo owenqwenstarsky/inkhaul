@@ -3752,6 +3752,87 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Flint: <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>, optional <think> block, no thinking switch
+    {
+        auto tst = peg_tester("models/templates/RecursiveSI-flint.jinja", detailed_debug);
+
+        tst.test("Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "<think>I'm\nthinking</think>"
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .run();
+
+        // non-string values are JSON in <arg_value>, a call may have no arguments
+        tst.test(
+               "Preparing updates."
+               "<tool_call>magic_int"
+               "<arg_key>ref</arg_key><arg_value>42</arg_value>"
+               "<arg_key>name</arg_key><arg_value>上海</arg_value>"
+               "</tool_call>"
+               "<tool_call>set_config"
+               "<arg_key>config</arg_key><arg_value>{\"source\": \"flint\", \"options\": {\"strict\": true}}</arg_value>"
+               "</tool_call>"
+               "<tool_call>nested_args"
+               "<arg_key>tags</arg_key><arg_value>[\"alpha\", \"测试\"]</arg_value>"
+               "<arg_key>entries</arg_key><arg_value>[{\"id\": 1, \"label\": \"first\"}]</arg_value>"
+               "</tool_call>"
+               "<tool_call>empty_args"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ magic_int_tool, config_tool, nested_args_tool, empty_args_tool })
+            .expect_content("Preparing updates.")
+            .expect_tool_calls({
+                { "magic_int", R"({"ref": 42, "name": "上海"})", {} },
+                { "set_config", R"({"config": {"source": "flint", "options": {"strict": true}}})", {} },
+                { "nested_args", R"({"tags": ["alpha", "测试"], "entries": [{"id": 1, "label": "first"}]})", {} },
+                { "empty_args", "{}", {} },
+            })
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "<think>I need to output the invoice details in JSON</think>"
+               R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // Spark2.5 uses tagged arguments with forced-open thinking.
     {
         auto tst = peg_tester("models/templates/Spark2.5.jinja", detailed_debug);
@@ -5785,6 +5866,49 @@ static void test_qwen38_template() {
     }
 }
 
+static void test_flint_template() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/RecursiveSI-flint.jinja");
+
+    common_chat_msg system;
+    system.role    = "system";
+    system.content = "You are Flint.";
+    common_chat_msg developer;
+    developer.role    = "developer";
+    developer.content = "Answer briefly.";
+    common_chat_msg tool_result;
+    tool_result.role         = "tool";
+    tool_result.tool_name    = "special_function";
+    tool_result.tool_call_id = "call0";
+    tool_result.content      = "Sunny";
+
+    auto render = [&](const std::vector<common_chat_msg> & messages, const std::vector<common_chat_tool> & tools) {
+        common_chat_templates_inputs inputs;
+        inputs.messages              = messages;
+        inputs.tools                 = tools;
+        inputs.add_generation_prompt = true;
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_PEG_NATIVE, params.format);
+        assert_equals(std::string("<|assistant|>"), params.generation_prompt);
+        return params.prompt.str();
+    };
+
+    // the developer role keeps its own token, it is not mapped to system
+    assert_equals(std::string("<|system|>You are Flint.<|developer|>Answer briefly.<|user|>Hey there!<|assistant|>"),
+                  render({ system, developer, message_user }, {}));
+
+    // the tool list follows the system message, a tool result is an observation
+    const std::string with_tools = render({ system, message_user, message_assist_call, tool_result }, { special_function_tool });
+    assert_contains(with_tools, "<|system|>You are Flint.<|system|>\n# Tools\n");
+    assert_contains(with_tools, "\"name\": \"special_function\"");
+    assert_ends_with(with_tools,
+                     "<|user|>Hey there!"
+                     "<|assistant|><tool_call>special_function<arg_key>arg1</arg_key><arg_value>1</arg_value></tool_call>"
+                     "<|observation|><tool_response>Sunny</tool_response>"
+                     "<|assistant|>");
+}
+
 static void test_msg_diffs_compute() {
     LOG_DBG("%s\n", __func__);
     {
@@ -5945,6 +6069,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_qwen38_template();
+        test_flint_template();
         test_prompt_parts();
         test_chat_session();
         test_chat_json_depth();

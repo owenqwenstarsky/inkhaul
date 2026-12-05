@@ -10,6 +10,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_BAILINGMOE3,      "bailingmoe3"      },
     { LLM_ARCH_CLIP,             "clip"             }, // dummy, only used by llama-quantize
     { LLM_ARCH_DFLASH,           "dflash"           },
+    { LLM_ARCH_FLINT,            "flint"            },
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_KOLIBRI1,         "kolibri1"         },
@@ -669,6 +670,8 @@ bool llm_arch_sm_tensor_splits_attn(const llm_arch & arch) {
 
 bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
     switch (arch) {
+        case LLM_ARCH_FLINT: // [TAG_MOE_AMAX_SCALE]
+            return true;
         default:
             return false;
     }

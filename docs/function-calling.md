@@ -18,6 +18,7 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
   - DeepSeek R1 (WIP / seems reluctant to call any tools?)
   - Inkling / Inkling 2 (dedicated parser, `common/parsers/inkling.cpp`)
   - Qwen 3.5 / 3.6, Qwen3.8-Flash-Next and other templates with Qwen3-Coder XML tool calls (`<tool_call>` with `<function=...>` and `<parameter=...>`, dedicated parser, `common/parsers/qwen3-coder.cpp`), with `<think>` reasoning when the template has it
+  - Flint v1.1 (`<tool_call>name<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`, read by the template analysis), with an optional `<think>` block; a `developer` message keeps its own `<|developer|>` turn
 
 - Generic tool call is supported when the template isn't recognized by native format handlers (you'll see `Chat format: Generic` in the logs).
   - Use `--chat-template-file` to override the template when appropriate (see examples below)
