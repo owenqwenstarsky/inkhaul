@@ -1810,6 +1810,19 @@ static const real_repo real_repos[] = {
       {"Q8_0", "Qwen3-Coder-Next-Q8_0-00001-of-00003.gguf", 3, "", "", ""}},
      {"Q8_0", "Q6_K", "Q4_K_M"}},
 
+    {"lmstudio-community/Qwen3.5-122B-A10B-GGUF",
+     {{"Qwen3.5-122B-A10B-Q4_K_M", 2},
+      {"Qwen3.5-122B-A10B-Q6_K", 3},
+      {"Qwen3.5-122B-A10B-Q8_0", 4},
+      {"mmproj-Qwen3.5-122B-A10B-BF16.gguf"}},
+     {
+      {"", "Qwen3.5-122B-A10B-Q4_K_M-00001-of-00002.gguf", 2, "mmproj-Qwen3.5-122B-A10B-BF16.gguf", "", ""},
+      {"Q4_K_M", "Qwen3.5-122B-A10B-Q4_K_M-00001-of-00002.gguf", 2, "mmproj-Qwen3.5-122B-A10B-BF16.gguf", "", ""},
+      {"Q6_K", "Qwen3.5-122B-A10B-Q6_K-00001-of-00003.gguf", 3, "mmproj-Qwen3.5-122B-A10B-BF16.gguf", "", ""},
+      {"Q8_0", "Qwen3.5-122B-A10B-Q8_0-00001-of-00004.gguf", 4, "mmproj-Qwen3.5-122B-A10B-BF16.gguf", "", ""},
+      {"BF16", "", 0, "", "", ""}},
+     {"Q8_0", "Q6_K", "Q4_K_M"}},
+
     {"LocalAI-io/privacy-filter-multilingual-GGUF",
      {{"privacy-filter-multilingual-f16.gguf"},
       {"privacy-filter-multilingual-q8.gguf"}},

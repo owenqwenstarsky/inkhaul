@@ -624,6 +624,17 @@ static void set_qwen4exp_real_ratios(gguf_context * gguf) {
     ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,  n_embd/8);
 }
 
+// the GDN heads of Qwen3.5-122B-A10B: 4 value heads per key head, of 128
+// the expert width is a multiple of the K-quant block, so the experts can be Q4_K and Q6_K
+static void set_qwen35moe_real_ratios(gguf_context * gguf) {
+    kv_writer ms(LLM_ARCH_QWEN35MOE, gguf);
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,             uint32_t(2));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,          uint32_t(8));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,              uint32_t(128));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,              uint32_t(8*128));
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, uint32_t(256));
+}
+
 static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/) {
     return true;
 }
@@ -1506,9 +1517,21 @@ static bool test_longhaul_expert_split(const std::string & label, const std::str
 struct longhaul_variant {
     const char * name;
     bool split_gate_up; // ffn_gate_exps and ffn_up_exps instead of ffn_gate_up_exps, as in the unsloth files
-    bool mixed_down;    // ffn_down_exps of layer 1 in F16, so the cache builds two groups, as in the unsloth files
+    bool mixed_down;    // ffn_down_exps of layer 1 in type_down_mixed, so the cache builds two groups, as in the unsloth files
     bool mtp;           // an MTP block after the trunk, loaded but not run
+    ggml_type type_gate_up    = GGML_TYPE_F32; // with split_gate_up
+    ggml_type type_down       = GGML_TYPE_F32;
+    ggml_type type_down_mixed = GGML_TYPE_F16; // of layer 1 with mixed_down
+    bool      split_files     = false;         // also run as 2 split files
+
+    // the file has the weights of the in-memory model
+    bool exact() const {
+        return !mixed_down && type_gate_up == GGML_TYPE_F32 && type_down == GGML_TYPE_F32;
+    }
 };
+
+static bool test_longhaul_splits(const std::string & label, const std::string & path, const size_t seed, const float stdev,
+        ggml_backend_dev_t gpu, const size_t cache_size, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref);
 
 static void write_longhaul_variant(const std::string & src, const std::string & dst, const llm_arch arch, const longhaul_variant & v, const uint32_t n_layer) {
     auto new_tensor = [](ggml_context * ctx, const std::string & name, ggml_type type, const ggml_tensor * like, int64_t ne1) {
@@ -1518,6 +1541,16 @@ static void write_longhaul_variant(const std::string & src, const std::string & 
     };
     auto replace = [](std::string str, const std::string & from, const std::string & to) {
         return str.replace(str.find(from), from.size(), to);
+    };
+    // an F32 tensor in another type, with the same name and shape
+    auto to_type = [&](ggml_context * ctx, ggml_tensor * t, ggml_type type) {
+        GGML_ASSERT(t->type == GGML_TYPE_F32);
+        if (type == GGML_TYPE_F32) {
+            return t;
+        }
+        ggml_tensor * res = new_tensor(ctx, t->name, type, t, t->ne[1]);
+        ggml_quantize_chunk(type, (const float *) t->data, res->data, 0, ggml_nrows(t), t->ne[0], nullptr);
+        return res;
     };
     const std::string blk_mtp = "blk." + std::to_string(n_layer) + ".";
 
@@ -1577,8 +1610,8 @@ static void write_longhaul_variant(const std::string & src, const std::string & 
                 memcpy((char *) gate->data + e*gate->nb[2], src_e,                n_ff*t->nb[1]);
                 memcpy((char *) up->data   + e*up->nb[2],   src_e + n_ff*t->nb[1], n_ff*t->nb[1]);
             }
-            out.push_back(gate);
-            out.push_back(up);
+            out.push_back(to_type(ctx, gate, v.type_gate_up));
+            out.push_back(to_type(ctx, up,   v.type_gate_up));
             return;
         }
         if (v.split_gate_up && name.find("ffn_gate_up_exps.") != std::string::npos) {
@@ -1592,16 +1625,17 @@ static void write_longhaul_variant(const std::string & src, const std::string & 
             return;
         }
         if (v.mixed_down && name == "blk.1.ffn_down_exps.weight") {
-            GGML_ASSERT(t->type == GGML_TYPE_F32);
-            ggml_tensor * down = new_tensor(ctx, name, GGML_TYPE_F16, t, t->ne[1]);
-            ggml_fp32_to_fp16_row((const float *) t->data, (ggml_fp16_t *) down->data, ggml_nelements(t));
-            out.push_back(down);
+            out.push_back(to_type(ctx, t, v.type_down_mixed));
+            return;
+        }
+        if (v.type_down != GGML_TYPE_F32 && ends_with(name, "ffn_down_exps.weight")) {
+            out.push_back(to_type(ctx, t, v.type_down));
             return;
         }
         out.push_back(t);
     };
 
-    rewrite_gguf(src, dst, edit, map, 16*1024*1024);
+    rewrite_gguf(src, dst, edit, map, 64*1024*1024);
 }
 
 // LongHaul: a file-backed MoE model keeps its experts on disk and reads them into a cache on the GPU
@@ -1618,10 +1652,13 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     const longhaul_variant split      = { ", gate/up split",          true,  false, false };
     const longhaul_variant split_down = { ", gate/up split, F16 down", true,  true,  false };
     const longhaul_variant mtp        = { ", MTP block",              false, false, true  };
+    // the lmstudio Qwen3.5-122B-A10B files: Q4_K_M has Q6_K down experts in half the layers, all files are split
+    const longhaul_variant q4_k_m     = { ", Q4_K_M layout",          true,  true,  false, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, true };
+    const longhaul_variant q8_0       = { ", Q8_0",                   true,  false, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 };
 
     // type_exps: GGML_TYPE_COUNT is the default F32 experts
     // indexer_top_k: 0 keeps the fixture's, which selects all pools
-    // real_ratios: the qwen4exp PLE and HC ratios of the real files (set_qwen4exp_real_ratios)
+    // real_ratios: the ratios of the real files (set_qwen4exp_real_ratios, set_qwen35moe_real_ratios)
     struct arch_variants {
         llm_arch                      arch;
         ggml_type                     type_exps;
@@ -1643,6 +1680,8 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split }, 8 });
     // the Qwen4-35B-A3B Q4_K_M layout: real ratios, 8 experts used, and the down experts of some layers in another type
     archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split, split_down }, 0, 8, true });
+    // Qwen3.5-122B-A10B: 4 GDN value heads per key head, 8 experts used, K-quant experts in split files
+    archs.push_back({ LLM_ARCH_QWEN35MOE, GGML_TYPE_COUNT, { q4_k_m, q8_0 }, 0, 8, true });
 
     bool all_ok = true;
     for (const arch_variants & av : archs) {
@@ -1667,8 +1706,10 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             if (av.indexer_top_k != 0) {
                 gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), av.indexer_top_k);
             }
-            if (av.real_ratios) {
+            if (av.real_ratios && arch == LLM_ARCH_QWEN4EXP) {
                 set_qwen4exp_real_ratios(gguf_ctx.get());
+            } else if (av.real_ratios && arch == LLM_ARCH_QWEN35MOE) {
+                set_qwen35moe_real_ratios(gguf_ctx.get());
             }
             if (type_exps != GGML_TYPE_COUNT) {
                 // quantized experts need rows that are a multiple of the block size
@@ -1735,7 +1776,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 try {
                     auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, { gpu });
                     logits_ref = get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens);
-                    if (!v.mixed_down) {
+                    if (v.exact()) {
                         const double nmse_val = nmse(logits_mem, logits_ref);
                         char buf[32];
                         snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
@@ -1747,7 +1788,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                     detail = err.what();
                 }
                 fclose(file);
-                if (!v.mixed_down) {
+                if (v.exact()) {
                     LOG("LongHaul %s, file vs. in-memory model: %s (%s)\n", label.c_str(), ok ? "OK" : "FAIL", detail.c_str());
                 }
                 all_ok = all_ok && ok;
@@ -1811,6 +1852,10 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 set_env("LLAMA_LONGHAUL_IO_THREADS", nullptr);
                 LOG("LongHaul %s, cache %s: %s (%s)\n", label.c_str(), cc.name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
                 all_ok = all_ok && ok;
+            }
+
+            if (v.split_files) {
+                all_ok = test_longhaul_splits(label, path, seed, stdev, gpu, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
             }
 
             if (gpu2 != nullptr) {
@@ -1940,6 +1985,30 @@ static std::vector<std::string> write_splits(const std::string & path) {
         GGML_ASSERT(gguf_write_to_file(outs[i].get(), paths[i].c_str(), false));
     }
     return paths;
+}
+
+// the model of path as 2 split files, the experts are read from both files
+static bool test_longhaul_splits(const std::string & label, const std::string & path, const size_t seed, const float stdev,
+        ggml_backend_dev_t gpu, const size_t cache_size, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const std::vector<std::string> splits = write_splits(path);
+    bool ok = true;
+    std::string detail;
+    try {
+        auto model_and_ctx = get_model_and_ctx(nullptr, nullptr, seed, stdev, { gpu }, LLAMA_SPLIT_MODE_LAYER, nullptr, cache_size, splits);
+        const double nmse_val = nmse(logits_ref, get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens));
+        char buf[32];
+        snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
+        detail = buf;
+        ok = nmse_val <= 1e-4;
+    } catch (const std::exception & err) {
+        ok = false;
+        detail = err.what();
+    }
+    for (const std::string & p : splits) {
+        std::filesystem::remove(p);
+    }
+    LOG("LongHaul %s, 2 split files: %s (%s)\n", label.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+    return ok;
 }
 
 // decodes a prompt of n_prompt tokens, then the rest in batches of 1 to 3 tokens
@@ -2320,28 +2389,7 @@ static int test_longhaul_bailingmoe3(const std::string & arch_filter, const size
             continue;
         }
 
-        // a split model, the experts are read from both files
-        {
-            const std::vector<std::string> splits = write_splits(path);
-            bool ok = true;
-            std::string detail;
-            try {
-                auto model_and_ctx = get_model_and_ctx(nullptr, nullptr, seed, stdev, { gpu }, LLAMA_SPLIT_MODE_LAYER, nullptr, cache_size(5), splits);
-                const double nmse_val = nmse(logits_ref, get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens));
-                char buf[32];
-                snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
-                detail = buf;
-                ok = nmse_val <= 1e-4;
-            } catch (const std::exception & err) {
-                ok = false;
-                detail = err.what();
-            }
-            for (const std::string & p : splits) {
-                std::filesystem::remove(p);
-            }
-            LOG("LongHaul %s, 2 split files: %s (%s)\n", name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
-            all_ok = all_ok && ok;
-        }
+        all_ok = test_longhaul_splits(name, path, seed, stdev, gpu, cache_size(5), tokens, logits_ref) && all_ok;
 
         // a cache that cannot hold the experts of one token, no cache without the test hook and no GPU are errors
         struct error_case {

@@ -37,6 +37,9 @@ The binaries are in `build/bin`. Then:
 # Qwen 3.6 35B-A3B, with its experts on disk and the vision projector (mmproj) downloaded with it
 ./build/bin/llama-server -hf ggml-org/Qwen3.6-35B-A3B-GGUF:Q4_K_M -lhc 1G
 
+# Qwen 3.5 122B-A10B (2 split files, 65 GiB of experts on disk) with a 4 GiB expert cache and a 32k context
+./build/bin/llama-server -hf lmstudio-community/Qwen3.5-122B-A10B-GGUF:Q4_K_M -lhc 4G -c 32768
+
 # Ling-3.2-air (124B, 512 experts per layer) with a 4 GiB expert cache
 ./build/bin/llama-cli -hf bartowski/Ling-3.2-air-GGUF:Q4_K_M -lhc 4G
 
@@ -64,6 +67,8 @@ Flint v1.1 reads about 540 MB per generated token when no expert is cached. Its 
 Qwen3.8-Flash-Next reads about 1.4 GiB (unsloth UD-Q4_K_XL) to 2.3 GiB (ggml-org Q8_0) from disk per generated token when no expert is cached. Its n-gram embedding table stays in the file and is read on demand (`-lzm, --lazy-mode auto`, the default). On a 24 GB Mac, the resident weights (about 5.5 GB), a 4 GiB cache and a 64k context (about 2 GiB of KV and indexer cache) leave the rest of the memory to the page cache. Use `-c 32768` or a smaller cache if memory is tight. See [docs/longhaul.md](docs/longhaul.md#sizing-for-qwen38-flash-next) for the cache sizes.
 
 Qwen4-35B-A3B reads about 581 MiB (ggml-org Q4_K_M) to 1020 MiB (Q8_0) from disk per generated token when no expert is cached. With Q4_K_M the resident weights are about 2.3 GiB, and from 1 GiB the cache holds all experts of a layer, so it does not limit `n_ubatch`. Its train context is 1M tokens, which is the default when `-c` is not set: the KV cache needs 20 KiB per token (1.25 GiB at 64k, 20 GiB at 1M), so set `-c`. On a 16 GB Mac, start with `-lhc 2G -c 32768`. For MTP drafting, download `mtp-Qwen4-35B-A3B-Q8_0.gguf` and add `-md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp` (see the MTP note above). The draft has its own expert cache of `-lhc`, at most the 256 experts of the MTP block (816 MiB in Q8_0). See [docs/longhaul.md](docs/longhaul.md#sizing-for-qwen4-35b-a3b) for the cache sizes.
+
+Qwen3.5-122B-A10B reads about 2 GiB (lmstudio Q4_K_M) to 3.6 GiB (Q8_0) from disk per generated token when no expert is cached. With Q4_K_M the resident weights are about 3.7 GiB, and from 4 GiB the cache does not limit `n_ubatch` (5 at the default 512M). Its train context is 262144 tokens, the default when `-c` is not set: the KV cache needs 24 KiB per token (0.75 GiB at 32k, 6 GiB at 262144). See [docs/longhaul.md](docs/longhaul.md#sizing-for-qwen-35--36) for the cache sizes.
 
 On Linux or Windows with an NVIDIA GPU, build with CUDA (needs the [CUDA toolkit](https://developer.nvidia.com/cuda-toolkit)) and run the same commands:
 
