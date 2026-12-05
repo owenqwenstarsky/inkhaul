@@ -37,6 +37,7 @@ enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,
     LLM_GRAPH_TYPE_ENCODER,
     LLM_GRAPH_TYPE_DECODER,
+    LLM_GRAPH_TYPE_DECODER_MTP, // the MTP (NextN) block alone, see LLAMA_CONTEXT_TYPE_MTP
 };
 
 enum llm_fused_op {
@@ -128,6 +129,24 @@ public:
 
 
 // original batch index of each ubatch token, used as set_rows destination rows
+// the token or embd input of an MTP graph, plus the target hidden state of each token from ubatch.embd_state
+class llm_graph_input_embd_h : public llm_graph_input_i {
+public:
+    llm_graph_input_embd_h(int64_t n_embd, int64_t n_embd_state) : n_embd(n_embd), n_embd_state(n_embd_state) {}
+    virtual ~llm_graph_input_embd_h() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * tokens = nullptr; // I32 [n_batch]
+    ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch]
+
+    const int64_t n_embd       = 0;
+    const int64_t n_embd_state = 0;
+};
+
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
     llm_graph_input_batch_idxs() = default;
@@ -571,7 +590,8 @@ struct llm_graph_params {
                 (!ubatch.embd  && !other.ubatch.embd)  ||
                 (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
             ) &&
-            (!ubatch.embd_row == !other.ubatch.embd_row);
+            (!ubatch.embd_row == !other.ubatch.embd_row) &&
+            (!ubatch.embd_state == !other.ubatch.embd_state);
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
@@ -938,6 +958,9 @@ struct llm_graph_context {
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+
+    // F32 [n_embd_state, n_tokens] input of the target hidden state, uploaded from ubatch.embd_state
+    ggml_tensor * build_inp_embd_state(int64_t n_embd_state) const;
 
 
     ggml_tensor * build_inp_pos() const;

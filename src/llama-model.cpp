@@ -873,7 +873,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn < hparams.n_layer_all);
-    // Qwen 3.5, qwen4exp and bailingmoe3 load their MTP block and skip it, the other archs have none
+    // Qwen 3.5 and bailingmoe3 skip their MTP block, qwen4exp runs it in an MTP context, the other archs have none
     if (hparams.n_layer_nextn > 0 && arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_BAILINGMOE3) {
         throw std::runtime_error("NextN/MTP layers are not supported");
     }
@@ -2081,9 +2081,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     // bailingmoe3: KDA layers keep recurrent state, the other layers an MLA (K-only) cache
     // qwen4exp: Qwen 3.5 layout plus one indexer key per token for the QSA layers
     if (arch == LLM_ARCH_QWEN4EXP) {
-        llama_memory_hybrid::layer_filter_cb filter_idx = nullptr;
+        llama_memory_hybrid::layer_filter_cb filter_attn = [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
+        llama_memory_hybrid::layer_filter_cb filter_recr = [&](uint32_t il) { return il < hparams.n_layer() &&  hparams.is_recr(il); };
+        llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
         if (hparams.indexer_head_size > 0) {
             filter_idx = [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
+        }
+
+        // the MTP context holds the MTP block alone: its attention and indexer cache, no recurrent layer
+        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+            filter_recr = [&](uint32_t)    { return false; };
+            if (filter_idx) {
+                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+            }
         }
 
         return new llama_memory_hybrid_idx(
@@ -2103,8 +2114,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* rs_replay         */ cparams.rs_replay,
             /* offload           */ cparams.offload_kqv,
             /* unified           */ cparams.kv_unified,
-            /* filter_attn       */ [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); },
-            /* filter_recr       */ [&](uint32_t il) { return il < hparams.n_layer() &&  hparams.is_recr(il); },
+            /* filter_attn       */ std::move(filter_attn),
+            /* filter_recr       */ std::move(filter_recr),
             /* filter_idx        */ std::move(filter_idx));
     }
     if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_BAILINGMOE3) {
@@ -2307,12 +2318,20 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
     return model->hparams.n_embd_out();
 }
 
+int32_t llama_model_n_embd_nextn(const llama_model * model) {
+    return model->hparams.n_embd_nextn();
+}
+
 int32_t llama_model_n_layer_offload(const llama_model * model) {
     return model->n_layer_offload();
 }
 
 int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
+}
+
+int32_t llama_model_n_layer_nextn(const llama_model * model) {
+    return model->hparams.n_layer_nextn;
 }
 
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {

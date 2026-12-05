@@ -36,7 +36,7 @@ llama-server -m Inkling-2-Mini-AD-Q4_K.gguf -md dspark-Inkling-2-Mini-Q8_0.gguf 
 ```
 
 Only DSpark drafts are supported. A DFlash draft without the Markov head (no `markov_w1.weight` tensor) fails to load.
-DSpark is tested with Inkling 2 targets only. The Qwen 3.5 / 3.6 and Qwen3.8-Flash-Next MTP (multi-token prediction) block is not supported: it is skipped when the main GGUF has it, and `mtp-*.gguf` files are not downloaded. The `dflash-*.gguf` drafters of the Qwen3.8-Flash-Next repos are not supported either.
+DSpark is tested with Inkling 2 targets only. For the MTP block of Qwen4-35B-A3B and Qwen3.8-Flash-Next, see [MTP](#mtp-draft-mtp). The `dflash-*.gguf` drafters of the Qwen3.8-Flash-Next repos are not supported.
 `draft-dflash` is an alias that runs the DSpark draft. Without `--spec-type`, a draft model with the `dflash` architecture is detected as `draft-dflash`.
 `draft-dflash` and `draft-dspark` cannot be combined.
 
@@ -49,6 +49,26 @@ Values above 0 require a draft with a confidence head.
 See:
 
 - #25173
+
+### MTP (`draft-mtp`)
+
+The MTP (multi-token prediction) block of a `qwen4exp` model (Qwen4-35B-A3B, Qwen3.8-Flash-Next) drafts tokens. It is one QSA layer that was trained with the model. For the token at position `p + 1` it reads the token and the hidden state of the target at `p` (the 4 hyper-connection streams after the last layer, 8192 values per token for Qwen4-35B-A3B), and it gives the logits of the token at `p + 2`. Each draft step gives its own hidden state to the next step, up to `--spec-draft-n-max` tokens.
+
+The block is only in a separate file, `mtp-*.gguf` (for example `mtp-Qwen4-35B-A3B-Q8_0.gguf` in the unsloth repo). Download it and give it with `-md`. `-hf` does not download it, and `--spec-type draft-mtp` must be given:
+
+```bash
+llama-server -m Qwen4-35B-A3B-Q4_K_M.gguf -md mtp-Qwen4-35B-A3B-Q8_0.gguf \
+    --spec-type draft-mtp --spec-draft-n-max 3 -lhc 2G -c 32768
+```
+
+- The MTP file can only be a draft model. As a main model it fails with a message that tells you to use `--spec-type draft-mtp`.
+- A main GGUF that has the MTP block loads and skips it. It is not used for drafting.
+- The target and the MTP file must have the same architecture and hidden state width, else the draft fails to start.
+- The experts of the MTP block stay on disk (LongHaul). The draft context has its own expert cache of `-lhc`, next to the cache of the target. It never takes more than the 256 experts of the block (816 MiB in Q8_0).
+- The target keeps `--spec-draft-n-max` recurrent states per sequence to roll back rejected drafts, as for DSpark.
+- `--spec-draft-p-min P` stops a draft at the first token whose probability is below `P`. `--spec-draft-sampling probabilistic` works as for `draft-simple`.
+- `draft-mtp` cannot be combined with `draft-simple`, `draft-dflash` or `draft-dspark`.
+- The MTP blocks of Qwen 3.5 / 3.6 (`qwen35`, `qwen35moe`) and Ling (`bailingmoe3`) are not supported.
 
 ### n-gram Cache (`ngram-cache`)
 
@@ -160,7 +180,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-dflash|draft-dspark|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-cache]
+--spec-type [none|draft-simple|draft-dflash|draft-dspark|draft-mtp|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-cache]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -298,6 +318,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `draft-simple` | Use a simple draft model for speculation |
 | `draft-dflash` | Alias of `draft-dspark` |
 | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
+| `draft-mtp` | Use the MTP block of a `qwen4exp` model, from an `mtp-*.gguf` draft model |
 | `ngram-cache` | Use n-gram cache lookup |
 | `ngram-simple` | Use simple n-gram pattern matching |
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |

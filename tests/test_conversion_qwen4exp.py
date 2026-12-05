@@ -1,4 +1,4 @@
-"""Test Qwen3.8-Flash-Next (qwen4exp) conversion with small synthetic checkpoints; no GPU or model downloads required.
+"""Test Qwen3.8-Flash-Next and Qwen4 (qwen4exp) conversion with small synthetic checkpoints; no GPU or model downloads required.
 
 Install dependencies and run from the repository root:
     python -m pip install -r requirements/requirements-convert_hf_to_gguf.txt
@@ -14,13 +14,15 @@ import re
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
 from safetensors.torch import save_file
+from tokenizers import Tokenizer, models, pre_tokenizers, decoders
 
 from conversion import get_model_class
-from conversion.base import gguf
+from conversion.base import TextModel, gguf
 from conversion.qwen4exp import Qwen4ExpTextModel, Qwen4ExpVisionModel
 
 
@@ -39,6 +41,10 @@ PLE_DIM, PLE_SHARD_ROWS, PLE_SHARDS = H // PLE_HEADS, 40, 3
 # 45-bit multipliers, as in the real checkpoint: a float32 round trip would change them
 PLE_MULTIPLIERS = [1, 35184372088891, 17592186044423]
 EOS, IMAGE_TOKEN = 60, 61
+N_FF = 40
+TEXT_NAMES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM", "Qwen4MoeForConditionalGeneration",
+              "Qwen4MoeForCausalLM", "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
+MMPROJ_NAMES = ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration")
 V_H, V_DEPTH, V_FF, V_PATCH, V_NPOS = 16, 2, 32, 4, 16
 
 # the tensor names of the ggml-org Qwen3.8-Flash-Next Q8_0 GGUF header, with the block id replaced by N
@@ -175,9 +181,42 @@ class Checkpoint:
                 t[f"{p}blocks.{i}.{name}.weight"] = self.rnd(*shape)
                 t[f"{p}blocks.{i}.{name}.bias"] = self.rnd(shape[0])
 
+    architecture = "Qwen4ExpForConditionalGeneration"
+
     def config(self) -> dict:
-        return {"architectures": ["Qwen4ExpForConditionalGeneration"], "text_config": text_config(), "vision_config": vision_config(),
+        return {"architectures": [self.architecture], "text_config": text_config(), "vision_config": vision_config(),
                 "image_token_id": IMAGE_TOKEN, "tie_word_embeddings": False}
+
+
+class Qwen4Checkpoint(Checkpoint):
+    """Qwen4-35B-A3B has the Qwen3.8-Flash-Next tensors under a new architecture name."""
+
+    architecture = "Qwen4MoeForConditionalGeneration"
+
+
+class DenseCheckpoint(Checkpoint):
+    """No experts: every layer has one gated FFN (mlp.gate_proj, up_proj, down_proj)."""
+
+    architecture = "Qwen4ForConditionalGeneration"
+
+    def add_layer(self, p, layer_type):
+        super().add_layer(p, layer_type)
+        t = self.tensors
+        m = f"{p}.mlp."
+        for name in [name for name in t if name.startswith(m)]:
+            del t[name]
+        t[m + "gate_proj.weight"] = self.rnd(N_FF, H)
+        t[m + "up_proj.weight"] = self.rnd(N_FF, H)
+        t[m + "down_proj.weight"] = self.rnd(H, N_FF)
+
+    def config(self) -> dict:
+        config = super().config()
+        tc = config["text_config"]
+        for key in ("num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size"):
+            del tc[key]
+        tc["num_experts"] = 0
+        tc["intermediate_size"] = N_FF
+        return config
 
 
 def convert(cls, ckpt: Checkpoint, ftype=gguf.LlamaFileType.ALL_F32):
@@ -222,9 +261,10 @@ class TestQwen4ExpConversion(unittest.TestCase):
         return self.ckpt.tensors["model.language_model." + name]
 
     def test_registration(self):
-        for name in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"):
+        for name in TEXT_NAMES:
             self.assertIs(get_model_class(name), Qwen4ExpTextModel, name)
-        self.assertIs(get_model_class("Qwen4ExpForConditionalGeneration", mmproj=True), Qwen4ExpVisionModel)
+        for name in MMPROJ_NAMES:
+            self.assertIs(get_model_class(name, mmproj=True), Qwen4ExpVisionModel, name)
 
     def test_names_match_the_published_gguf(self):
         names = {re.sub(r"^blk\.\d+\.", "blk.N.", name) for name in self.out}
@@ -304,6 +344,113 @@ class TestQwen4ExpConversion(unittest.TestCase):
         self.assertEqual(kv["clip.vision.projection_dim"], H)
         self.assertEqual(kv["clip.vision.is_deepstack_layers"], [False] * V_DEPTH)
         self.assertTrue(all(name.startswith(("v.", "mm.")) for name in out))
+
+
+class TestQwen4Conversion(unittest.TestCase):
+    """Qwen4-35B-A3B gives the same tensors and keys as Qwen3.8-Flash-Next."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ckpt = Qwen4Checkpoint()
+        cls.out, cls.kv = convert(Qwen4ExpTextModel, cls.ckpt)
+
+    def test_names_match_the_published_gguf(self):
+        names = {re.sub(r"^blk\.\d+\.", "blk.N.", name) for name in self.out}
+        self.assertEqual(names, GGUF_NAMES)
+        self.assertFalse([name for name in self.out if name.startswith(f"blk.{len(LAYER_TYPES)}.") or "nextn" in name])
+
+    def test_kv(self):
+        a = "qwen4exp."
+        self.assertEqual(self.kv["general.architecture"], "qwen4exp")
+        self.assertEqual(self.kv[a + "attention.compress_ratios"], [0, 0, 0, IDX_RATIO])
+        self.assertEqual(self.kv[a + "ple.layers"], [PLE_LAYER])
+        self.assertEqual(self.kv[a + "expert_count"], N_EXP)
+        self.assertNotIn(a + "nextn_predict_layers", self.kv)
+
+    def test_mmproj(self):
+        out, kv = convert(Qwen4ExpVisionModel, self.ckpt)
+        self.assertEqual(kv["clip.vision.projection_dim"], H)
+        self.assertTrue(all(name.startswith(("v.", "mm.")) for name in out))
+
+
+class TestQwen4ExpDense(unittest.TestCase):
+    """With no experts, the converter writes the dense FFN that the runtime loads when expert_count is 0."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ckpt = DenseCheckpoint()
+        cls.out, cls.kv = convert(Qwen4ExpTextModel, cls.ckpt)
+
+    def test_dense_ffn(self):
+        names = {re.sub(r"^blk\.\d+\.", "blk.N.", name) for name in self.out}
+        dense = {"blk.N.ffn_gate.weight", "blk.N.ffn_up.weight", "blk.N.ffn_down.weight"}
+        moe = {name for name in GGUF_NAMES if "_exps." in name or "shexp" in name or "ffn_gate_inp" in name}
+        self.assertEqual(names, (GGUF_NAMES - moe) | dense)
+        for i in range(len(LAYER_TYPES)):
+            for name in ("gate", "up", "down"):
+                self.assertIn(f"blk.{i}.ffn_{name}.weight", self.out)
+        m = "model.language_model.layers.2.mlp."
+        np.testing.assert_array_equal(self.out["blk.2.ffn_gate.weight"][1], self.ckpt.tensors[m + "gate_proj.weight"].numpy())
+        np.testing.assert_array_equal(self.out["blk.2.ffn_down.weight"][1], self.ckpt.tensors[m + "down_proj.weight"].numpy())
+
+    def test_kv(self):
+        a = "qwen4exp."
+        self.assertEqual(self.kv[a + "expert_count"], 0)
+        self.assertEqual(self.kv[a + "feed_forward_length"], N_FF)
+        self.assertNotIn(a + "expert_feed_forward_length", self.kv)
+
+
+class TestQwen4Vocab(unittest.TestCase):
+    """Qwen4 keeps tokenizer.json in tokenizer-compat/, and its BPE has ignore_merges (tiktoken order).
+
+    The tiny tokenizer cannot give the Qwen 3.5 check hash, so the base pre-tokenizer lookup is patched to give "qwen35".
+    """
+
+    # "abcd" is a token that the merges cannot reach, as in tests/test-vocab-qwen4.cpp
+    VOCAB = {"a": 0, "b": 1, "c": 2, "d": 3, "\u0120": 4, "ab": 5, "cd": 6, "abcd": 7}
+    MERGES = [("a", "b"), ("c", "d")]
+
+    def write_tokenizer(self, directory: Path, ignore_merges: bool):
+        directory.mkdir(parents=True, exist_ok=True)
+        tok = Tokenizer(models.BPE(vocab=self.VOCAB, merges=self.MERGES, ignore_merges=ignore_merges))
+        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+        tok.decoder = decoders.ByteLevel()
+        tok.save(str(directory / "tokenizer.json"))
+        (directory / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+
+    def set_vocab(self, compat: bool | None, root: bool | None, base_pre: str = "qwen35") -> dict:
+        """compat and root: None for no tokenizer there, else its ignore_merges."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            config = Qwen4Checkpoint().config()
+            (path / "config.json").write_text(json.dumps(config))
+            save_file({"model.language_model.embed_tokens.weight": torch.zeros(N_VOCAB, H)}, path / "model.safetensors")
+            if compat is not None:
+                self.write_tokenizer(path / "tokenizer-compat", compat)
+            if root is not None:
+                self.write_tokenizer(path, root)
+            model = Qwen4ExpTextModel(path, gguf.LlamaFileType.ALL_F32, path / "unused.gguf", hparams=json.loads(json.dumps(config)))
+            with mock.patch.object(TextModel, "get_vocab_base_pre", return_value=base_pre):
+                model.set_vocab()
+            self.assertEqual(model.dir_model, path)
+            return {key: value.value for key, value in model.gguf_writer.kv_data[0].items()}
+
+    def test_compat_dir(self):
+        kv = self.set_vocab(compat=True, root=None)
+        self.assertEqual(kv["tokenizer.ggml.model"], "gpt2")
+        self.assertEqual(kv["tokenizer.ggml.pre"], "qwen4")
+        self.assertEqual(kv["tokenizer.ggml.tokens"][:len(self.VOCAB)], list(self.VOCAB))
+        self.assertEqual(kv["tokenizer.ggml.merges"], [" ".join(m) for m in self.MERGES])
+
+    def test_ignore_merges_selects_qwen4(self):
+        self.assertEqual(self.set_vocab(compat=False, root=None)["tokenizer.ggml.pre"], "qwen35")
+        # a tokenizer.json at the root wins over tokenizer-compat/
+        self.assertEqual(self.set_vocab(compat=False, root=True)["tokenizer.ggml.pre"], "qwen4")
+        self.assertEqual(self.set_vocab(compat=True, root=False)["tokenizer.ggml.pre"], "qwen35")
+
+    def test_other_pre_is_kept(self):
+        # ignore_merges only changes the Qwen 3.5 result
+        self.assertEqual(self.set_vocab(compat=True, root=None, base_pre="qwen2")["tokenizer.ggml.pre"], "qwen2")
 
 
 class TestQwen4ExpPleScale(unittest.TestCase):

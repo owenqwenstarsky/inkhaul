@@ -2257,6 +2257,91 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 
     {
+        // Qwen4: Qwen3-Coder tool calls, compact "<think>...</think>" with no separators
+        auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
+        tst.specials(qwen3_coder_specials);
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        tst.test(
+               "I'm\nthinking</think>"
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>"
+               "<tool_call>\n"
+               "<function=special_function_with_opt>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "<parameter=arg2>\n2\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({
+                special_function_tool, special_function_tool_with_optional_param
+        })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        tst.test(
+               "I need to output the invoice details in JSON</think>"
+               R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // a reasoning effort from the request keeps the compact layout
+        tst.test(
+               "I'm\nthinking</think>"
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .chat_template_kwargs({ { "reasoning_effort", "\"low\"" } })
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+    }
+
+    {
         // Qwen3.5 (basically same as Nemotron, but keeping separate tests just in case)
         auto tst = peg_tester("models/templates/Qwen3.5-4B.jinja", detailed_debug);
         tst.specials(qwen3_coder_specials);
@@ -5501,6 +5586,13 @@ static void test_template_generation_prompt() {
     }
 
     {
+        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+        check(tmpls, basic(),                  "<|im_start|>assistant\n<think>");
+        check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ");
+        check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>I'm");
+    }
+
+    {
         auto tmpls = read_templates("models/templates/Reka-Edge.jinja");
         check(tmpls, basic(),                  "assistant: <think>\n");
         check(tmpls, continuation_content(),   "assistant: <think>\nI'm thinking\n</think>\n\nHello, ");
@@ -5660,6 +5752,71 @@ static void test_chat_session() {
     }
 }
 
+// Qwen4 writes "<think>" + reasoning + "</think>" + content with no separators
+static void test_qwen4_chat_session() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { message_user };
+    inputs.tools            = { special_function_tool };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        assert_equals(std::string("<|im_start|>assistant\n<think>"), session.generation_prompt());
+        // the reasoning budget closes with the bare tag, the template never writes a newline before it
+        assert_equals(json(std::vector<std::string>{ "</think>", "<tool_call>" }).dump(), json(session.thinking_end_tags()).dump());
+
+        const std::string output =
+            "I'm\nthinking</think>"
+            "Let me check."
+            "<tool_call>\n"
+            "<function=special_function>\n"
+            "<parameter=arg1>\n1\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>";
+        for (size_t i = 0; i < output.size(); i += 3) {
+            session.feed(common_chat_input(output.substr(i, 3)));
+        }
+        assert_msg_equals(simple_assist_msg("Let me check.", "I'm\nthinking", "special_function", "{\"arg1\":1}"), session.finish());
+    }
+
+    // thinking off renders an empty think block, the output is content only
+    {
+        common_chat_templates_inputs off = inputs;
+        off.enable_thinking = false;
+        common_chat_session session(tmpls.get(), nullptr, off);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), session.generation_prompt());
+        session.feed(common_chat_input("Hello, world!"));
+        assert_msg_equals(simple_assist_msg("Hello, world!"), session.finish());
+    }
+
+    // a continued message is written back the way the template renders it
+    {
+        common_chat_templates_inputs cont;
+        cont.messages               = { message_user, message_assist_prefill_content };
+        cont.add_generation_prompt  = false;
+        cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+        cont.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
+
+        common_chat_session session(tmpls.get(), nullptr, cont);
+        assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), session.generation_prompt());
+        session.feed(common_chat_input("world!"));
+        assert_msg_equals(simple_assist_msg("Hello, world!", "I'm thinking"), session.msg());
+    }
+
+    // tool results are their own turn, "<|im_start|>tool"
+    {
+        bool found = false;
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        for (const auto & d : session.message_delimiters().delimiters) {
+            found |= d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "<|im_start|>tool\n";
+        }
+        assert_equals(true, found);
+    }
+}
+
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
     const auto arrays = [](size_t n) {
@@ -5794,6 +5951,7 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
     assert_supports_effort("models/templates/Qwen3.8-Flash-Next.jinja", true);
+    assert_supports_effort("models/templates/Qwen4-35B-A3B.jinja", true);
 
     auto assert_effort_levels = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -5807,6 +5965,7 @@ static void test_reasoning_effort_caps() {
     // Kolibri-1.1 falls back to high, so high, xhigh and max render as an unknown level; minimal is an alias of low
     assert_effort_levels("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", { "none", "low", "medium" });
     assert_effort_levels("models/templates/Qwen3.8-Flash-Next.jinja", { "low", "medium", "xhigh" });
+    assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
 
     auto assert_effort_rejected = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -5816,6 +5975,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
     assert_effort_rejected("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", {});
     assert_effort_rejected("models/templates/Qwen3.8-Flash-Next.jinja", { "minimal", "high", "max" });
+    assert_effort_rejected("models/templates/Qwen4-35B-A3B.jinja", { "minimal", "medium", "max" });
 }
 
 // Qwen3.8-Flash-Next: past turns keep their thinking unless preserve_thinking is false, and the effort sets the system text
@@ -5907,6 +6067,105 @@ static void test_flint_template() {
                      "<|assistant|><tool_call>special_function<arg_key>arg1</arg_key><arg_value>1</arg_value></tool_call>"
                      "<|observation|><tool_response>Sunny</tool_response>"
                      "<|assistant|>");
+}
+
+// Qwen4: the system turn always names the effort, past turns keep their thinking unless preserve_thinking is false,
+// tool results are their own turn, and "off" (or enable_thinking=false) closes the think block at once
+static void test_qwen4_template() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+
+    common_chat_msg past = simple_assist_msg("Past answer", "Past thoughts");
+    common_chat_msg user2;
+    user2.role    = "user";
+    user2.content = "Next question";
+
+    auto render = [&](const std::vector<common_chat_msg> & messages, const std::map<std::string, std::string> & kwargs, bool enable_thinking = true) {
+        common_chat_templates_inputs inputs;
+        inputs.messages              = messages;
+        inputs.add_generation_prompt = true;
+        inputs.chat_template_kwargs  = kwargs;
+        inputs.enable_thinking       = enable_thinking;
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    // high is the default effort, the thinking of past turns is kept
+    const std::string def = render({ message_user, past, user2 }, {});
+    assert_contains(def, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n");
+    assert_contains(def, "<|im_start|>assistant\n<think>Past thoughts</think>Past answer<|im_end|>");
+    assert_ends_with(def, "<|im_start|>assistant\n<think>");
+
+    const std::string dropped = render({ message_user, past, user2 }, { { "preserve_thinking", "false" } });
+    if (dropped.find("Past thoughts") != std::string::npos) {
+        throw std::runtime_error("preserve_thinking=false kept the thinking of a past turn:\n" + dropped);
+    }
+    assert_contains(dropped, "<|im_start|>assistant\n<think></think>Past answer<|im_end|>");
+
+    assert_contains(render({ message_user }, { { "reasoning_effort", "\"xhigh\"" } }), "Reasoning effort is set to xhigh.");
+    assert_contains(render({ message_user }, { { "reasoning_effort", "\"low\"" } }),   "Reasoning effort is set to low.");
+
+    const std::string off = render({ message_user }, {}, /* enable_thinking= */ false);
+    assert_contains(off, "Reasoning effort is set to off.");
+    assert_ends_with(off, "<|im_start|>assistant\n<think></think>");
+
+    // the developer role is a system turn
+    common_chat_msg developer;
+    developer.role    = "developer";
+    developer.content = "Be brief.";
+    assert_contains(render({ developer, message_user }, {}), "<|im_start|>system\nBe brief.<|im_end|>\n");
+
+    // a tool result is its own turn, not a user turn
+    common_chat_msg call = simple_assist_msg("", "", "special_function", "{\"arg1\": 1}", "call_1");
+    common_chat_msg result;
+    result.role         = "tool";
+    result.content      = "42";
+    result.tool_call_id = "call_1";
+    const std::string tool = render({ message_user, call, result }, {});
+    assert_contains(tool, "<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>");
+    assert_contains(tool, "<|im_start|>tool\n42\n<|im_end|>\n");
+
+    // the template raises on a level it does not know
+    bool raised = false;
+    try {
+        render({ message_user }, { { "reasoning_effort", "\"medium\"" } });
+    } catch (const std::exception &) {
+        raised = true;
+    }
+    if (!raised) {
+        throw std::runtime_error("reasoning_effort=medium must be rejected by the template");
+    }
+}
+
+// the OAI field reasoning_effort="off" turns thinking off, the Qwen4 template then writes an empty think block
+static void test_reasoning_effort_off() {
+    LOG_DBG("%s\n", __func__);
+
+    server_chat_params opt;
+    opt.tmpls            = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+    opt.use_jinja        = true;
+    opt.enable_thinking  = true;
+    opt.reasoning_budget = -1;
+    opt.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    auto parse = [&](const char * effort) {
+        json body = {
+            {"messages", json::array({json{{"role", "user"}, {"content", "hello"}}})},
+            {"reasoning_effort", effort},
+        };
+        std::vector<raw_buffer> out_files;
+        common_chat_session     out_session;
+        return oaicompat_chat_params_parse(nullptr, body, opt, out_files, out_session)["prompt"].get<std::string>();
+    };
+
+    for (const char * effort : { "off", "none" }) {
+        const std::string prompt = parse(effort);
+        assert_contains(prompt, "Reasoning effort is set to off.");
+        assert_ends_with(prompt, "<|im_start|>assistant\n<think></think>");
+    }
+    const std::string low = parse("low");
+    assert_contains(low, "Reasoning effort is set to low.");
+    assert_ends_with(low, "<|im_start|>assistant\n<think>");
 }
 
 static void test_msg_diffs_compute() {
@@ -6070,8 +6329,11 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_qwen38_template();
         test_flint_template();
+        test_qwen4_template();
+        test_reasoning_effort_off();
         test_prompt_parts();
         test_chat_session();
+        test_qwen4_chat_session();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

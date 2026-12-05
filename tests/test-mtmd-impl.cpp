@@ -116,7 +116,7 @@ MAKE_TEST(test_image_preprocessor_inkling2v) {
 
 // tiny random qwen3vl_merger mmproj, with the tensor names of the converter and the head size of Qwen3.5 (72)
 // the base weights do not depend on with_deepstack, deepstack only appends a merger on layer 0
-// proj_dim is the width of the text model, Qwen3.8-Flash-Next uses 2560 and no deepstack
+// proj_dim is the width of the text model, Qwen3.8-Flash-Next uses 2560 and Qwen4-35B-A3B 2048, both with no deepstack
 static bool write_tiny_qwen3vl(const std::string & fname, bool with_deepstack, int proj_dim = 48) {
     const int n_embd = 144, n_ff = 64, n_layer = 2, patch_size = 16, image_size = 64;
     const int n_pos = (image_size / patch_size) * (image_size / patch_size);
@@ -342,32 +342,34 @@ MAKE_TEST(test_qwen3vl_encode_deepstack) {
     t.assert_true("main path max diff = " + std::to_string(diff), diff < 1e-5f);
 }
 
-// Qwen3.8-Flash-Next: the same merger with a 2560 wide projection and no deepstack
+// Qwen3.8-Flash-Next (2560) and Qwen4-35B-A3B (2048): the same merger with a wide projection and no deepstack
 MAKE_TEST(test_qwen3vl_encode_wide_proj) {
-    const int proj_dim = 2560;
-    tiny_qwen3vl_file file(false, proj_dim);
-    if (!t.assert_true("write gguf", file.ok)) {
-        return;
-    }
-    mtmd_models models_cpu = load_tiny_qwen3vl(file.path, nullptr);
-    t.assert_equal("n_deepstack_layers", 0, models_cpu.v->n_deepstack_layers);
-    t.assert_equal("n_mmproj_embd", proj_dim, models_cpu.v->n_mmproj_embd());
+    for (const int proj_dim : { 2560, 2048 }) {
+        t.log("proj_dim = " + std::to_string(proj_dim));
+        tiny_qwen3vl_file file(false, proj_dim);
+        if (!t.assert_true("write gguf", file.ok)) {
+            return;
+        }
+        mtmd_models models_cpu = load_tiny_qwen3vl(file.path, nullptr);
+        t.assert_equal("n_deepstack_layers", 0, models_cpu.v->n_deepstack_layers);
+        t.assert_equal("n_mmproj_embd", proj_dim, models_cpu.v->n_mmproj_embd());
 
-    const mtmd_image_f32 img = make_random_image(96, 64);
-    const std::vector<float> out_cpu = encode_tiny_qwen3vl(*models_cpu.v, nullptr, img);
-    if (!t.assert_equal("encode size", size_t(3 * 2 * proj_dim), out_cpu.size())) {
-        return;
-    }
-    t.assert_true("finite", std::all_of(out_cpu.begin(), out_cpu.end(), [](float v) { return std::isfinite(v); }));
+        const mtmd_image_f32 img = make_random_image(96, 64);
+        const std::vector<float> out_cpu = encode_tiny_qwen3vl(*models_cpu.v, nullptr, img);
+        if (!t.assert_equal("encode size", size_t(3 * 2 * proj_dim), out_cpu.size())) {
+            return;
+        }
+        t.assert_true("finite", std::all_of(out_cpu.begin(), out_cpu.end(), [](float v) { return std::isfinite(v); }));
 
-    ggml_backend_dev_t dev_gpu = mtmd_select_device(true, nullptr);
-    if (dev_gpu) {
-        mtmd_models models_gpu = load_tiny_qwen3vl(file.path, dev_gpu);
-        const std::vector<float> out_gpu = encode_tiny_qwen3vl(*models_gpu.v, dev_gpu, img);
-        if (t.assert_equal("gpu size", out_cpu.size(), out_gpu.size())) {
-            const float diff = max_abs_diff(out_cpu, out_gpu);
-            t.log("cpu vs " + std::string(ggml_backend_dev_name(dev_gpu)) + " max diff = " + std::to_string(diff));
-            t.assert_true("cpu vs " + std::string(ggml_backend_dev_name(dev_gpu)) + " max diff = " + std::to_string(diff), diff < 1e-2f);
+        ggml_backend_dev_t dev_gpu = mtmd_select_device(true, nullptr);
+        if (dev_gpu) {
+            mtmd_models models_gpu = load_tiny_qwen3vl(file.path, dev_gpu);
+            const std::vector<float> out_gpu = encode_tiny_qwen3vl(*models_gpu.v, dev_gpu, img);
+            if (t.assert_equal("gpu size", out_cpu.size(), out_gpu.size())) {
+                const float diff = max_abs_diff(out_cpu, out_gpu);
+                t.log("cpu vs " + std::string(ggml_backend_dev_name(dev_gpu)) + " max diff = " + std::to_string(diff));
+                t.assert_true("cpu vs " + std::string(ggml_backend_dev_name(dev_gpu)) + " max diff = " + std::to_string(diff), diff < 1e-2f);
+            }
         }
     }
 }

@@ -1284,6 +1284,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     auto mparams_dft = common_model_params_to_llama(params_dft);
     auto cparams_dft = common_context_params_to_llama(params_dft);
     cparams_dft.n_rs_seq = 0;
+    if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+        // an MTP model file can only make an MTP context
+        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    }
 
     const common_fit_extra_model extra = {
         /*.paths_model  =*/ params_dft.model.get_paths(),
@@ -1605,6 +1609,16 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     int ret;
     {
         common_batch batch = common_batch_get_one(ctx, tmp);
+
+        // an MTP context needs a target hidden state per entry, zeros are enough for this probe
+        std::vector<float> zeros;
+        if (llama_get_context_type(ctx) == LLAMA_CONTEXT_TYPE_MTP) {
+            zeros.assign(llama_model_n_embd_nextn(llama_get_model(ctx)), 0.0f);
+            for (int32_t i = 0; i < batch.size(); ++i) {
+                batch.set_embd_state(i, { zeros.data(), 1, zeros.size() });
+            }
+        }
+
         ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     }
     if (ret != 0) {
@@ -2121,6 +2135,14 @@ bool common_batch::set_embd(int32_t idx, llama_embd embd) {
     return true;
 }
 
+bool common_batch::set_embd_state(int32_t idx, llama_embd state) {
+    if (idx < 0 || idx >= size() || state.data == nullptr || tokens[idx].state.data != nullptr) {
+        return false;
+    }
+    tokens[idx].state = state;
+    return true;
+}
+
 int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, embd, {} };
     for (int32_t j = 0; j < n_pos; ++j) {
@@ -2174,6 +2196,10 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             llama_batch_ext_set_pos(res, idx, t.pos.data());
         }
         GGML_ASSERT(idx == i - off);
+
+        if (t.state.data && !llama_batch_ext_set_embd_state(res, idx, t.state)) {
+            GGML_ABORT("%s: failed to set the state embedding of the entry at index %d\n", __func__, i);
+        }
 
         for (const llama_seq_id seq_id : t.seq_ids_extra) {
             if (!llama_batch_ext_add_seq(res, idx, seq_id)) {
