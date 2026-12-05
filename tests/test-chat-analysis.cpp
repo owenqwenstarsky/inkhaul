@@ -48,6 +48,7 @@ static const std::vector<std::string> ALL_TEMPLATE_PATHS = {
     "models/templates/Qwen-QwQ-32B.jinja",
     "models/templates/Qwen-Qwen2.5-7B-Instruct.jinja",
     "models/templates/Qwen3-Coder.jinja",
+    "models/templates/RecursiveSI-flint.jinja",
     "models/templates/deepseek-ai-DeepSeek-R1-Distill-Llama-8B.jinja",
     "models/templates/deepseek-ai-DeepSeek-R1-Distill-Qwen-32B.jinja",
     "models/templates/deepseek-ai-DeepSeek-V3.1.jinja",
