@@ -17,7 +17,8 @@ Function calling is supported for all models (see https://github.com/ggml-org/ll
   - Command R7B
   - DeepSeek R1 (WIP / seems reluctant to call any tools?)
   - Inkling / Inkling 2 (dedicated parser, `common/parsers/inkling.cpp`)
-  - Qwen 3.5 / 3.6, Qwen3.8-Flash-Next and other templates with Qwen3-Coder XML tool calls (`<tool_call>` with `<function=...>` and `<parameter=...>`, dedicated parser, `common/parsers/qwen3-coder.cpp`), with `<think>` reasoning when the template has it
+  - Qwen 3.5 / 3.6, Qwen3.8-Flash-Next, Qwen4 and other templates with Qwen3-Coder XML tool calls (`<tool_call>` with `<function=...>` and `<parameter=...>`, dedicated parser, `common/parsers/qwen3-coder.cpp`), with `<think>` reasoning when the template has it
+    - Qwen4 (`models/templates/Qwen4-35B-A3B.jinja`) writes the think block with no newlines (`<think>...</think>`), and an empty `<think></think>` when thinking is off. Tool results are their own `tool` turn. Its `reasoning_effort` levels are `low`, `high` (the default) and `xhigh`; `off` (or `none`, or `enable_thinking: false`) turns thinking off, and the template raises on other levels, which the server answers with a 400
 
 - Generic tool call is supported when the template isn't recognized by native format handlers (you'll see `Chat format: Generic` in the logs).
   - Use `--chat-template-file` to override the template when appropriate (see examples below)

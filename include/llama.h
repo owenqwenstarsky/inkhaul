@@ -232,6 +232,7 @@ extern "C" {
 
     enum llama_context_type {
         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
+        LLAMA_CONTEXT_TYPE_MTP     = 1, // runs the MTP (NextN) block of the model on the hidden state of a target, see llama_batch_ext_set_embd_state()
     };
 
     // the head on the block of a DFlash draft model
@@ -605,6 +606,7 @@ extern "C" {
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
+    LLAMA_API  enum llama_context_type   llama_get_context_type(const struct llama_context * ctx);
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
@@ -613,7 +615,9 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model); // width of the NextN hidden state rows, see llama_get_embeddings_nextn()
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model); // MTP (NextN) blocks after the trunk layers
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1040,6 +1044,14 @@ extern "C" {
     // Set the token embedding for the token at index idx in the batch
     // use it after llama_batch_ext_add_token() to have an entry with both a token id and an embedding
     LLAMA_API bool llama_batch_ext_set_embd_token(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                     struct llama_embd   embd);
+
+    // Set the state embedding of the entry at index idx: for an MTP context, the target hidden state (llama_model_n_embd_out() floats)
+    // that goes with the token of the entry. Set it on all entries of a batch or on none.
+    // Returns false if the context takes no state embedding.
+    LLAMA_API bool llama_batch_ext_set_embd_state(
                                 struct llama_batch_ext * batch,
                                                int32_t   idx,
                                      struct llama_embd   embd);

@@ -2,6 +2,7 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "speculative.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -576,6 +577,28 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     return ret;
 }
 
+// the ratios of the real qwen4exp files (Qwen3.8-Flash-Next, Qwen4-35B-A3B): 16 PLE heads of n_embd/16 (n-gram 3, 8 heads per n-gram), HC rank n_embd/8
+static void set_qwen4exp_real_ratios(gguf_context * gguf) {
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    kv_writer ms(arch, gguf);
+    const uint32_t n_embd  = gguf_get_val_u32(gguf, gguf_find_key(gguf, llama_arch_kv_name(arch, LLM_KV_EMBEDDING_LENGTH).c_str()));
+    const uint32_t n_vocab = gguf_get_val_u32(gguf, gguf_find_key(gguf, llama_arch_kv_name(arch, LLM_KV_VOCAB_SIZE).c_str()));
+
+    const uint32_t ple_heads_per_ngram = 8;
+    const uint32_t ple_n_heads         = (3 - 1)*ple_heads_per_ngram;
+    GGML_ASSERT(n_embd % ple_n_heads == 0);
+    std::vector<uint64_t> ple_head_offsets(ple_n_heads);
+    std::vector<uint64_t> ple_head_vocab_sizes(ple_n_heads, n_vocab);
+    for (uint32_t h = 0; h < ple_n_heads; h++) {
+        ple_head_offsets[h] = uint64_t(h)*n_vocab;
+    }
+    ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        ple_heads_per_ngram);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, n_embd/ple_n_heads);
+    ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,           ple_head_offsets);
+    ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       ple_head_vocab_sizes);
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,  n_embd/8);
+}
+
 static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/) {
     return true;
 }
@@ -824,7 +847,6 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_QWEN35MOE:
-        case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KOLIBRI1:
             return true;
@@ -838,6 +860,8 @@ static bool moe_implemented(const llm_arch arch) {
         return true;
     }
     switch (arch) {
+        case LLM_ARCH_QWEN4EXP: // dense FFN layers when expert_count is 0
+            return true;
         default:
             return false;
     }
@@ -1562,8 +1586,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     ggml_backend_dev_t gpu2 = get_gpu(nullptr, gpu);
 
     const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
-    const uint32_t n_expert      = 16;
-    const uint32_t n_expert_used = 2;
+    const uint32_t n_expert = 16;
 
     const longhaul_variant base       = { "",                         false, false, false };
     const longhaul_variant split      = { ", gate/up split",          true,  false, false };
@@ -1572,11 +1595,14 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
 
     // type_exps: GGML_TYPE_COUNT is the default F32 experts
     // indexer_top_k: 0 keeps the fixture's, which selects all pools
+    // real_ratios: the qwen4exp PLE and HC ratios of the real files (set_qwen4exp_real_ratios)
     struct arch_variants {
         llm_arch                      arch;
         ggml_type                     type_exps;
         std::vector<longhaul_variant> variants;
         uint32_t                      indexer_top_k = 0;
+        uint32_t                      n_expert_used = 2;
+        bool                          real_ratios   = false;
     };
     std::vector<arch_variants> archs;
     for (const llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
@@ -1589,16 +1615,20 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split, base, split_down, mtp } });
     // a top-k below the pool count, so the sparse selection runs on the ubatches the cache clamps
     archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split }, 8 });
+    // the Qwen4-35B-A3B Q4_K_M layout: real ratios, 8 experts used, and the down experts of some layers in another type
+    archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split, split_down }, 0, 8, true });
 
     bool all_ok = true;
     for (const arch_variants & av : archs) {
-        const llm_arch  arch      = av.arch;
-        const ggml_type type_exps = av.type_exps;
+        const llm_arch  arch          = av.arch;
+        const ggml_type type_exps     = av.type_exps;
+        const uint32_t  n_expert_used = av.n_expert_used;
         if (!arch_matches(arch_filter, arch)) {
             continue;
         }
         const std::string name = std::string(llama_arch_name(arch)) + (type_exps == GGML_TYPE_COUNT ? "" : std::string(" ") + ggml_type_name(type_exps)) +
-            (av.indexer_top_k == 0 ? "" : ", top-k " + std::to_string(av.indexer_top_k));
+            (av.indexer_top_k == 0 ? "" : ", top-k " + std::to_string(av.indexer_top_k)) +
+            (av.real_ratios ? ", real ratios, " + std::to_string(n_expert_used) + " used" : "");
         if (gpu == nullptr) {
             LOG("LongHaul %s: SKIP (no GPU)\n", name.c_str());
             continue;
@@ -1610,6 +1640,9 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(), n_expert_used);
             if (av.indexer_top_k != 0) {
                 gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), av.indexer_top_k);
+            }
+            if (av.real_ratios) {
+                set_qwen4exp_real_ratios(gguf_ctx.get());
             }
             if (type_exps != GGML_TYPE_COUNT) {
                 // quantized experts need rows that are a multiple of the block size
@@ -1707,9 +1740,11 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO;
             };
             const size_t size_min = cache_size(n_expert_used);
+            // 5 slots for 2 experts used, at most one layer less one slot
+            const int32_t n_slots_mid = std::min<int32_t>(2*n_expert_used + 1, n_expert - 1);
             std::vector<cache_case> cases = {
-                { std::to_string(n_expert_used) + " slots", size_min,             nullptr },
-                { "5 slots",                                cache_size(5),        nullptr },
+                { std::to_string(n_expert_used) + " slots", size_min,                 nullptr },
+                { std::to_string(n_slots_mid) + " slots",   cache_size(n_slots_mid),  nullptr },
                 { std::to_string(n_expert) + " slots",      cache_size(n_expert), nullptr },
                 { "512 MiB",                                512ull*1024*1024,     nullptr },
             };
@@ -1753,8 +1788,8 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             }
 
             if (gpu2 != nullptr) {
-                all_ok = test_longhaul_two_gpus(label, path, seed, stdev, gpu, gpu2, cache_size(5), tokens, logits_ref) && all_ok;
-                all_ok = test_longhaul_expert_split(label, path, seed, stdev, gpu, gpu2, cache_size(5), size_min, tokens, logits_ref) && all_ok;
+                all_ok = test_longhaul_two_gpus(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
+                all_ok = test_longhaul_expert_split(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), size_min, tokens, logits_ref) && all_ok;
             }
 
             // a cache that cannot hold the experts of one token, no cache without the test hook, and no GPU are errors
@@ -2380,6 +2415,28 @@ static void write_qwen4exp_pairs(const std::string & src, const std::string & ds
     rewrite_gguf(src, dst, edit, map);
 }
 
+// the model loads the PLE conv kernel as [kern, 1, hc_dim], the converter writes it as [kern, hc_dim] in the file type (BF16 in the real files)
+static void write_qwen4exp_conv_2d(const std::string & src, const std::string & dst, ggml_type type) {
+    auto edit = [](gguf_context *, ggml_context *) {};
+    auto map = [&](ggml_context * ctx, ggml_tensor * t, std::vector<ggml_tensor *> & out) {
+        if (!ends_with(t->name, "ple_conv1d.weight")) {
+            out.push_back(t);
+            return;
+        }
+        GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_n_dims(t) == 3 && t->ne[1] == 1);
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, type, t->ne[0], t->ne[2]);
+        ggml_set_name(r, t->name);
+        const float * src_data = (const float *) t->data;
+        switch (type) {
+            case GGML_TYPE_F32:  memcpy(r->data, src_data, ggml_nbytes(t)); break;
+            case GGML_TYPE_BF16: ggml_fp32_to_bf16_row(src_data, (ggml_bf16_t *) r->data, ggml_nelements(t)); break;
+            default: GGML_ABORT("unsupported type");
+        }
+        out.push_back(r);
+    };
+    rewrite_gguf(src, dst, edit, map);
+}
+
 // writes a model as 2 split files with the PLE table alone in the second one, and the table again as an unnumbered file (ple_path)
 static std::vector<std::string> write_ple_splits(const std::string & path, const std::string & ple_path) {
     gguf_file in(path);
@@ -2472,6 +2529,10 @@ static int test_qwen4exp(const std::string & arch_filter, const size_t seed, con
     write_qwen4exp_pairs(path_saved, path_merged, true);
     std::filesystem::remove(path_saved);
     const std::vector<std::string> splits = write_ple_splits(path_sep, path_ple);
+    const std::string path_conv_f32  = get_tmp_gguf_path();
+    const std::string path_conv_bf16 = get_tmp_gguf_path();
+    write_qwen4exp_conv_2d(path_sep, path_conv_f32,  GGML_TYPE_F32);
+    write_qwen4exp_conv_2d(path_sep, path_conv_bf16, GGML_TYPE_BF16);
 
     std::vector<float> logits_ref;
     try {
@@ -2482,6 +2543,8 @@ static int test_qwen4exp(const std::string & arch_filter, const size_t seed, con
     }
     if (!logits_ref.empty()) {
         report("merged weights",  logits_ref, [&]() { return logits_file(path_merged, LLAMA_LAZY_MODE_OFF); });
+        report("2D PLE conv kernel",      logits_ref, [&]() { return logits_file(path_conv_f32,  LLAMA_LAZY_MODE_OFF); });
+        report("2D BF16 PLE conv kernel", logits_ref, [&]() { return logits_file(path_conv_bf16, LLAMA_LAZY_MODE_OFF); });
         report("lazy PLE table",  logits_ref, [&]() { return logits_file(path_sep,    LLAMA_LAZY_MODE_ON);  });
         auto logits_splits = [&](const std::vector<std::string> & paths) {
             auto model_and_ctx = get_model_and_ctx(nullptr, nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 0, paths, nullptr, 0, nullptr, LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_ON);
@@ -2492,7 +2555,7 @@ static int test_qwen4exp(const std::string & arch_filter, const size_t seed, con
         std::filesystem::remove(splits[1]);
         report("external PLE table, no split 2",  logits_ref, [&]() { return logits_splits({ splits[0], path_ple }); });
     }
-    for (const std::string & path : { path_sep, path_merged, path_ple, splits[0], splits[1] }) {
+    for (const std::string & path : { path_sep, path_merged, path_ple, splits[0], splits[1], path_conv_f32, path_conv_bf16 }) {
         std::filesystem::remove(path);
     }
 
@@ -2582,6 +2645,725 @@ static int test_qwen4exp(const std::string & arch_filter, const size_t seed, con
         }
     }
 
+    // the ratios of the real files, 8 of 16 experts used: the device must match the CPU, and a prompt then steps must match one ubatch per 64 tokens
+    {
+        gguf_context_ptr gguf_real = get_gguf_ctx(arch, true);
+        set_qwen4exp_real_ratios(gguf_real.get());
+        gguf_set_val_u32(gguf_real.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(), 16);
+        gguf_set_val_u32(gguf_real.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(), 8);
+        bool ok = true;
+        std::string detail;
+        try {
+            auto mc_cpu = get_model_and_ctx(gguf_real.get(), nullptr, seed, stdev, {});
+            const std::vector<float> logits_cpu = get_logits(mc_cpu.first.get(), mc_cpu.second.get(), tokens);
+            const double nmse_steps = nmse(logits_cpu, get_logits_steps(mc_cpu.first.get(), mc_cpu.second.get(), tokens, 40));
+            char buf[64];
+            snprintf(buf, sizeof(buf), "steps NMSE %.2e", nmse_steps);
+            detail = buf;
+            ok = nmse_steps <= 1e-8;
+            if (!devs.empty()) {
+                auto mc_dev = get_model_and_ctx(gguf_real.get(), nullptr, seed, stdev, devs);
+                const double nmse_dev = nmse(logits_cpu, get_logits(mc_dev.first.get(), mc_dev.second.get(), tokens));
+                snprintf(buf, sizeof(buf), ", vs. CPU NMSE %.2e", nmse_dev);
+                detail += buf;
+                ok = ok && nmse_dev <= 1e-4;
+            }
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        LOG("qwen4exp real ratios (%s): %s (%s)\n", dev_name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    }
+
+    // a dense file (expert_count 0) has no experts on disk: with a cache size it gets no LongHaul tensors and the same logits as without it
+    if (!devs.empty()) {
+        bool ok = true;
+        std::string detail;
+        const std::string path_dense = get_tmp_gguf_path();
+        const std::string path_moe   = get_tmp_gguf_path();
+        try {
+            for (const auto & [path, moe] : { std::make_pair(path_dense, false), std::make_pair(path_moe, true) }) {
+                gguf_context_ptr g = get_gguf_ctx(arch, moe);
+                llama_model_ptr model_cpu = get_model(g.get(), nullptr, seed, stdev, {});
+                llama_model_save_with_meta(model_cpu.get(), g.get(), path.c_str());
+            }
+            auto load = [&](const std::string & path, size_t cache_size) {
+                FILE * file = fopen(path.c_str(), "rb");
+                GGML_ASSERT(file != nullptr);
+                try {
+                    auto res = get_model_and_ctx(nullptr, file, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, cache_size);
+                    fclose(file);
+                    return res;
+                } catch (...) {
+                    fclose(file);
+                    throw;
+                }
+            };
+            const size_t cache_size = 512u*1024*1024;
+            auto mc_moe = load(path_moe, cache_size);
+            if (!llama_model_has_longhaul(mc_moe.first.get())) {
+                throw std::runtime_error("the MoE file has no LongHaul tensors");
+            }
+            auto mc_dense = load(path_dense, cache_size);
+            if (llama_model_has_longhaul(mc_dense.first.get())) {
+                throw std::runtime_error("the dense file has LongHaul tensors");
+            }
+            const std::vector<float> logits_cache = get_logits(mc_dense.first.get(), mc_dense.second.get(), tokens);
+            auto mc_plain = load(path_dense, 0);
+            const double nmse_val = nmse(get_logits(mc_plain.first.get(), mc_plain.second.get(), tokens), logits_cache);
+            char buf[32];
+            snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
+            detail = buf;
+            ok = nmse_val == 0.0;
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        std::filesystem::remove(path_dense);
+        std::filesystem::remove(path_moe);
+        LOG("qwen4exp dense, no experts on disk (%s): %s (%s)\n", dev_name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    }
+
+    return all_ok ? 0 : 1;
+}
+
+// qwen4exp MTP: the files are written from a model with one more layer, a full-attention layer without PLE
+// full: the trunk and the MTP block, as a main file that has the block; mtp: token_embd, output and the block, without the PLE keys (mtp-*.gguf)
+static void write_qwen4exp_mtp_files(const std::string & src, const std::string & dst_full, const std::string & dst_mtp, const uint32_t n_layer) {
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    const std::string blk_mtp = "blk." + std::to_string(n_layer) + ".";
+
+    auto edit_full = [&](gguf_context * gguf, ggml_context * ctx) {
+        gguf_set_val_u32(gguf, llama_arch_kv_name(arch, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
+        auto get_u32 = [&](llm_kv kv) -> int64_t {
+            return gguf_get_val_u32(gguf, gguf_find_key(gguf, llama_arch_kv_name(arch, kv).c_str()));
+        };
+        const int64_t n_embd = get_u32(LLM_KV_EMBEDDING_LENGTH);
+        const int64_t hc     = get_u32(LLM_KV_HYPER_CONNECTION_COUNT);
+        const int64_t hc_lr  = get_u32(LLM_KV_HYPER_CONNECTION_LOW_RANK);
+        struct nextn_tensor { const char * name; int64_t ne0; int64_t ne1; };
+        const nextn_tensor nextn[] = {
+            { "nextn.eh_proj.weight",      2*n_embd,  n_embd    },
+            { "nextn.enorm.weight",        n_embd,    1         },
+            { "nextn.hnorm.weight",        n_embd,    hc        },
+            { "nextn.hc_head_norm.weight", n_embd,    hc        },
+            { "nextn.hc_head_down.weight", hc*n_embd, hc_lr     },
+            { "nextn.hc_head_up.weight",   hc_lr,     hc*n_embd },
+        };
+        for (const auto & nt : nextn) {
+            ggml_tensor * t = nt.ne1 == 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nt.ne0) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nt.ne0, nt.ne1);
+            const std::string name = blk_mtp + nt.name;
+            ggml_set_name(t, name.c_str());
+            std::vector<float> data(ggml_nelements(t));
+            fill_normal(data, name.c_str(), {});
+            memcpy(t->data, data.data(), ggml_nbytes(t));
+            gguf_add_tensor(gguf, t);
+        }
+    };
+    auto map_full = [&](ggml_context *, ggml_tensor * t, std::vector<ggml_tensor *> & out) {
+        // the optional scales of the MTP block are not loaded when the block is skipped, as in the LongHaul MTP variant
+        if (std::string(t->name).rfind(blk_mtp, 0) == 0 && ends_with(t->name, "scale")) {
+            return;
+        }
+        out.push_back(t);
+    };
+    rewrite_gguf(src, dst_full, edit_full, map_full, 16*1024*1024);
+
+    auto edit_mtp = [&](gguf_context * gguf, ggml_context *) {
+        const std::string prefix = std::string(llama_arch_name(arch)) + ".ple.";
+        for (int64_t i = gguf_get_n_kv(gguf) - 1; i >= 0; i--) {
+            const std::string key = gguf_get_key(gguf, i);
+            if (key.rfind(prefix, 0) == 0) {
+                gguf_remove_key(gguf, key.c_str());
+            }
+        }
+    };
+    auto map_mtp = [&](ggml_context *, ggml_tensor * t, std::vector<ggml_tensor *> & out) {
+        const std::string name = t->name;
+        if (name == "token_embd.weight" || name == "output.weight" || name.rfind(blk_mtp, 0) == 0) {
+            out.push_back(t);
+        }
+    };
+    rewrite_gguf(dst_full, dst_mtp, edit_mtp, map_mtp);
+}
+
+// an MTP context, null if the model cannot make one
+static llama_context_ptr get_mtp_ctx(llama_model * model, const size_t cache_size, const uint32_t n_ubatch = 64, const uint32_t n_seq = 1,
+        const llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_MTP) {
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx               = 0;
+    ctx_params.n_threads           = 4;
+    ctx_params.n_threads_batch     = 4;
+    ctx_params.n_ubatch            = n_ubatch;
+    ctx_params.n_seq_max           = n_seq;
+    ctx_params.longhaul_cache_size = cache_size;
+    ctx_params.ctx_type            = ctx_type;
+    return llama_context_ptr(llama_init_from_model(model, ctx_params));
+}
+
+static size_t argmax_row(const float * logits, const uint32_t n_vocab) {
+    return std::max_element(logits, logits + n_vocab) - logits;
+}
+
+// decodes the tokens with their state rows (h, n_state floats per token) into an MTP context, n_chunk entries per batch, all outputs
+// returns the logits and the h rows of the MTP block
+static void get_mtp_outputs(llama_context * ctx, const std::vector<llama_token> & tokens, const std::vector<float> & h, const size_t n_state,
+        const uint32_t n_chunk, std::vector<float> & logits, std::vector<float> & h_out) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const uint32_t n_tokens = tokens.size();
+    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_set_embeddings_nextn(ctx, true, /*masked*/ true);
+    logits.clear();
+    h_out.clear();
+    common_batch batch(ctx);
+    for (uint32_t i0 = 0; i0 < n_tokens; i0 += n_chunk) {
+        const uint32_t i1 = std::min(n_tokens, i0 + n_chunk);
+        batch.clear();
+        for (uint32_t pos = i0; pos < i1; pos++) {
+            const int32_t idx = batch.add(tokens[pos], pos, 0, true);
+            GGML_ASSERT(batch.set_embd_state(idx, { h.data() + (size_t) pos*n_state, 1, n_state }));
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the MTP batch");
+        }
+        for (uint32_t i = 0; i < i1 - i0; i++) {
+            const float * l = llama_get_logits_ith(ctx, i);
+            const float * r = llama_get_embeddings_nextn_ith(ctx, i);
+            logits.insert(logits.end(), l, l + n_vocab);
+            h_out.insert(h_out.end(), r, r + n_state);
+        }
+    }
+}
+
+struct mtp_draft_call {
+    llama_pos                pos0;
+    llama_token              id_last;
+    std::vector<llama_token> draft;
+};
+
+struct mtp_spec_result {
+    std::vector<llama_token>    seq;      // the prompt, then the generated tokens
+    std::vector<llama_token>    seq_all;  // seq with the tokens after the last draft round, seq_all[n_past] is the last id_last
+    llama_pos                   n_past = 0;
+    std::vector<mtp_draft_call> drafts;
+    size_t n_drafted  = 0;
+    size_t n_accepted = 0;
+};
+
+// greedy generation of n_gen tokens after the prompt, as speculative-simple does it
+// without ctx_dft no draft is made; n_force takes the first n_force draft tokens as accepted even when the target disagrees,
+// so that accept() sees n_accepted > 0 with the random weights (the output is not the greedy output then)
+static mtp_spec_result run_mtp_spec(llama_context * ctx_tgt, llama_context * ctx_dft, const std::vector<llama_token> & prompt,
+        const int32_t n_gen, const int32_t n_max, const int32_t n_force, const bool backend_sampling) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
+    const int32_t  n_prompt = prompt.size();
+    GGML_ASSERT(n_prompt >= 2);
+
+    auto * mem_tgt = llama_get_memory(ctx_tgt);
+    auto * mem_dft = ctx_dft ? llama_get_memory(ctx_dft) : nullptr;
+    llama_memory_clear(mem_tgt, true);
+    if (mem_dft) {
+        llama_memory_clear(mem_dft, true);
+    }
+
+    common_speculative_ptr spec;
+    if (ctx_dft) {
+        common_params_speculative sp;
+        sp.types                  = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sp.draft.n_max            = n_max;
+        sp.draft.n_min            = 0;
+        sp.draft.p_min            = 0.0f;
+        sp.draft.backend_sampling = backend_sampling;
+        sp.draft.ctx_tgt          = ctx_tgt;
+        sp.draft.ctx_dft          = ctx_dft;
+        spec.reset(common_speculative_init(sp, 1));
+        if (!spec) {
+            throw std::runtime_error("failed to init draft-mtp");
+        }
+    }
+
+    mtp_spec_result res;
+    res.seq = prompt;
+
+    common_batch batch(ctx_tgt);
+    for (int32_t i = 0; i < n_prompt - 1; i++) {
+        batch.add(prompt[i], i, 0, false);
+    }
+    if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode the prompt");
+    }
+    if (spec && !common_speculative_process(spec.get(), batch)) {
+        throw std::runtime_error("draft-mtp failed to process the prompt");
+    }
+
+    llama_tokens prompt_tgt(prompt.begin(), prompt.end() - 1);
+    llama_token  id_last = prompt.back();
+    llama_pos    n_past  = n_prompt - 1;
+    if (spec) {
+        common_speculative_begin(spec.get(), 0, prompt_tgt);
+    }
+
+    llama_tokens draft;
+    while ((int32_t) res.seq.size() - n_prompt < n_gen) {
+        draft.clear();
+        if (spec) {
+            const int32_t n_gen_left = n_gen - ((int32_t) res.seq.size() - n_prompt);
+            common_speculative_get_draft_params(spec.get(), 0) = {
+                /* .drafting = */ true,
+                /* .n_max    = */ std::max(0, std::min(n_max, n_gen_left - 1)),
+                /* .pos0     = */ n_past,
+                /* .id_last  = */ id_last,
+                /* .prompt   = */ &prompt_tgt,
+                /* .result   = */ &draft,
+            };
+            common_speculative_draft(spec.get());
+            res.drafts.push_back({ n_past, id_last, draft });
+            llama_memory_seq_rm(mem_dft, 0, n_past, -1);
+        }
+
+        batch.clear();
+        batch.add(id_last, n_past, 0, true);
+        for (size_t i = 0; i < draft.size(); i++) {
+            batch.add(draft[i], n_past + 1 + i, 0, true);
+        }
+        if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the verify batch");
+        }
+        if (spec && !common_speculative_process(spec.get(), batch)) {
+            throw std::runtime_error("draft-mtp failed to process the verify batch");
+        }
+
+        std::vector<llama_token> ids;
+        for (size_t i = 0; i <= draft.size(); i++) {
+            const llama_token t = argmax_row(llama_get_logits_ith(ctx_tgt, i), n_vocab);
+            if (i < draft.size() && (t == draft[i] || (int32_t) i < n_force)) {
+                ids.push_back(draft[i]);
+                continue;
+            }
+            ids.push_back(t);
+            break;
+        }
+        const uint16_t n_acc = ids.size() - 1;
+        if (spec) {
+            common_speculative_accept(spec.get(), 0, n_acc);
+        }
+        res.n_drafted  += draft.size();
+        res.n_accepted += n_acc;
+
+        prompt_tgt.push_back(id_last);
+        prompt_tgt.insert(prompt_tgt.end(), ids.begin(), ids.end() - 1);
+        res.seq.insert(res.seq.end(), ids.begin(), ids.end());
+        n_past += 1 + n_acc;
+        id_last = ids.back();
+
+        if (!llama_memory_seq_rm(mem_tgt, 0, n_past, -1)) {
+            throw std::runtime_error("failed to reject the drafts on the target");
+        }
+        if (mem_dft) {
+            llama_memory_seq_rm(mem_dft, 0, n_past, -1);
+        }
+    }
+    res.seq_all = res.seq;
+    res.n_past  = n_past;
+    res.seq.resize(n_prompt + n_gen);
+    return res;
+}
+
+// the target h rows of the first n tokens of seq, in one batch
+static std::vector<float> get_target_h(llama_context * ctx_tgt, const std::vector<llama_token> & seq, const uint32_t n, const size_t n_state) {
+    llama_memory_clear(llama_get_memory(ctx_tgt), true);
+    llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
+    common_batch batch(ctx_tgt);
+    for (uint32_t i = 0; i < n; i++) {
+        batch.add(seq[i], i, 0, i == n - 1);
+    }
+    if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode the sequence on the target");
+    }
+    std::vector<float> h((size_t) n*n_state);
+    for (uint32_t i = 0; i < n; i++) {
+        memcpy(h.data() + (size_t) i*n_state, llama_get_embeddings_nextn_ith(ctx_tgt, i), n_state*sizeof(float));
+    }
+    return h;
+}
+
+// the draft context of a run holds the catch-up of the tokens before n_past: one step on it must give the logits of the same step
+// after a catch-up of (token k, target h row k - 1) in one batch on ctx_ref
+static double mtp_catchup_nmse(llama_context * ctx_tgt, llama_context * ctx_dft, llama_context * ctx_ref, const mtp_spec_result & r) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
+    const size_t   n_state = llama_model_n_embd_nextn(llama_get_model(ctx_ref));
+    const llama_pos n_past = r.n_past;
+    const std::vector<float> h_tgt = get_target_h(ctx_tgt, r.seq_all, n_past, n_state);
+    const std::vector<float> zeros(n_state, 0.0f);
+
+    std::vector<float> logits[2];
+    llama_context * ctxs[2] = { ctx_dft, ctx_ref };
+    for (int c = 0; c < 2; c++) {
+        llama_context * ctx = ctxs[c];
+        llama_set_embeddings_nextn(ctx, true, /*masked*/ true);
+        common_batch batch(ctx);
+        if (ctx == ctx_ref) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+            for (llama_pos k = 0; k < n_past; k++) {
+                const int32_t idx = batch.add(r.seq_all[k], k, 0, false);
+                batch.set_embd_state(idx, { k == 0 ? zeros.data() : h_tgt.data() + (size_t) (k - 1)*n_state, 1, n_state });
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode the MTP catch-up");
+            }
+            batch.clear();
+        } else if (llama_memory_seq_pos_max(llama_get_memory(ctx), 0) != n_past - 1) {
+            throw std::runtime_error("the draft context does not end before n_past");
+        }
+        batch.add(r.seq_all[n_past], n_past, 0, true);
+        batch.set_embd_state(0, { h_tgt.data() + (size_t) (n_past - 1)*n_state, 1, n_state });
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the MTP probe");
+        }
+        const float * l = llama_get_logits_ith(ctx, 0);
+        logits[c].assign(l, l + n_vocab);
+    }
+    return nmse(logits[1], logits[0]);
+}
+
+// recomputes every draft of a run from the final sequence: the target h rows of the whole sequence in one batch,
+// then for each draft the MTP block over (token k, h row k - 1) for the tokens before pos0 and an autoregressive step per draft token
+// returns the number of draft tokens that differ
+static size_t count_mtp_draft_mismatches(llama_context * ctx_tgt, llama_context * ctx_mtp, const mtp_spec_result & r) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
+    const size_t   n_state = llama_model_n_embd_nextn(llama_get_model(ctx_mtp));
+    const uint32_t n_seq   = r.seq.size();
+
+    const std::vector<float> h_tgt = get_target_h(ctx_tgt, r.seq, n_seq, n_state);
+    const std::vector<float> zeros(n_state, 0.0f);
+    auto h_row = [&](llama_pos pos) { return pos < 0 ? zeros.data() : h_tgt.data() + (size_t) pos*n_state; };
+
+    llama_set_embeddings_nextn(ctx_mtp, true, /*masked*/ true);
+    common_batch batch(ctx_mtp);
+    std::vector<float> h_prev(n_state);
+    size_t n_mismatch = 0;
+    for (const mtp_draft_call & d : r.drafts) {
+        if (d.draft.empty()) {
+            continue;
+        }
+        GGML_ASSERT(r.seq[d.pos0] == d.id_last);
+        llama_memory_clear(llama_get_memory(ctx_mtp), true);
+        batch.clear();
+        for (llama_pos k = 0; k < d.pos0; k++) {
+            const int32_t idx = batch.add(r.seq[k], k, 0, false);
+            batch.set_embd_state(idx, { h_row(k - 1), 1, n_state });
+        }
+        if (batch.size() > 0 && llama_process(ctx_mtp, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the MTP catch-up");
+        }
+        memcpy(h_prev.data(), h_row(d.pos0 - 1), n_state*sizeof(float));
+        llama_token tok = d.id_last;
+        for (size_t j = 0; j < d.draft.size(); j++) {
+            batch.clear();
+            batch.add(tok, d.pos0 + j, 0, true);
+            batch.set_embd_state(0, { h_prev.data(), 1, n_state });
+            if (llama_process(ctx_mtp, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode an MTP step");
+            }
+            n_mismatch += (llama_token) argmax_row(llama_get_logits_ith(ctx_mtp, 0), n_vocab) != d.draft[j];
+            memcpy(h_prev.data(), llama_get_embeddings_nextn_ith(ctx_mtp, 0), n_state*sizeof(float));
+            tok = d.draft[j];
+        }
+    }
+    return n_mismatch;
+}
+
+// qwen4exp MTP (--spec-type draft-mtp): a separate MTP-only file drafts for the trunk
+// the main file skips the MTP block; the MTP context gives the same outputs for any batch split and on the device as on the CPU;
+// the drafts of draft-mtp are the ones the MTP block makes from the final sequence; greedy speculative generation gives the greedy output
+static int test_qwen4exp_mtp(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    if (!arch_matches(arch_filter, arch)) {
+        return 0;
+    }
+    std::vector<std::vector<ggml_backend_dev_t>> devs_list = { {} };
+    if (ggml_backend_dev_t gpu = get_gpu(target_backend, nullptr)) {
+        devs_list.push_back({ gpu });
+    }
+    auto dev_label = [](const std::vector<ggml_backend_dev_t> & devs) {
+        return devs.empty() ? std::string("CPU") : std::string(ggml_backend_dev_name(devs[0]));
+    };
+
+    bool all_ok = true;
+    auto report = [&](const std::string & name, const std::function<std::string()> & check) {
+        std::string err;
+        try {
+            err = check();
+        } catch (const std::exception & e) {
+            err = e.what();
+        }
+        const bool ok = err.rfind("OK", 0) == 0;
+        LOG("qwen4exp MTP %s: %s\n", name.c_str(), ok ? err.c_str() : ("FAIL (" + err + ")").c_str());
+        all_ok = all_ok && ok;
+    };
+
+    // the trunk of the fixture, then the MTP block as a full-attention layer
+    gguf_context_ptr gguf_trunk = get_gguf_ctx(arch, true);
+    const uint32_t n_layer = gguf_get_val_u32(gguf_trunk.get(), gguf_find_key(gguf_trunk.get(), llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT).c_str()));
+    const std::string path_full = get_tmp_gguf_path();
+    const std::string path_mtp  = get_tmp_gguf_path();
+    {
+        gguf_context_ptr gguf_all = get_gguf_ctx(arch, true, n_layer + 1);
+        std::vector<uint32_t> recr(n_layer + 1, 0);
+        for (uint32_t il = 0; il < n_layer; il++) {
+            recr[il] = (il + 1) % 2 != 0; // the full attention interval of 2 of the fixture
+        }
+        gguf_set_arr_data(gguf_all.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(), GGUF_TYPE_UINT32, recr.data(), recr.size());
+        const std::string path_saved = get_tmp_gguf_path();
+        llama_model_ptr model_cpu = get_model(gguf_all.get(), nullptr, seed, stdev, {});
+        llama_model_save_with_meta(model_cpu.get(), gguf_all.get(), path_saved.c_str());
+        write_qwen4exp_mtp_files(path_saved, path_full, path_mtp, n_layer);
+        std::filesystem::remove(path_saved);
+    }
+
+    // a model from a file, the file stays open while the model lives
+    using file_ptr = std::unique_ptr<FILE, int (*)(FILE *)>;
+    auto load = [&](const std::string & path, const std::vector<ggml_backend_dev_t> & devs) {
+        file_ptr file(fopen(path.c_str(), "rb"), fclose);
+        GGML_ASSERT(file);
+        llama_model_ptr model = get_model(nullptr, file.get(), seed, stdev, devs);
+        return std::make_pair(std::move(file), std::move(model));
+    };
+
+    const std::vector<llama_token> tokens = get_tokens(48, 128, seed);
+    const size_t cache_size = 512ull*1024*1024;
+
+    // the main file loads and skips the MTP block: the logits of the trunk alone
+    report("main file skips the block (CPU)", [&]() -> std::string {
+        auto mc_ref = get_model_and_ctx(gguf_trunk.get(), nullptr, seed, stdev, {});
+        const std::vector<float> ref = get_logits(mc_ref.first.get(), mc_ref.second.get(), tokens);
+        auto fm = load(path_full, {});
+        llama_context_ptr lctx(get_mtp_ctx(fm.second.get(), 0, 64, 1, LLAMA_CONTEXT_TYPE_DEFAULT));
+        if (!lctx) {
+            return "no context on the main file";
+        }
+        const double nmse_val = nmse(ref, get_logits(fm.second.get(), lctx.get(), tokens));
+        return (nmse_val <= 1e-12 ? "OK" : "") + string_format(" (NMSE %.2e)", nmse_val);
+    });
+
+    // the errors: the file of a kind used as the other kind, and an MTP batch without the state
+    report("errors (CPU)", [&]() -> std::string {
+        auto fm_mtp  = load(path_mtp,  {});
+        auto fm_full = load(path_full, {});
+        if (llama_model_n_layer_nextn(fm_mtp.second.get()) != 1 || llama_model_n_embd_nextn(fm_mtp.second.get()) != llama_model_n_embd_nextn(fm_full.second.get())) {
+            return "wrong nextn layer count or width";
+        }
+        if (get_mtp_ctx(fm_mtp.second.get(), 0, 64, 1, LLAMA_CONTEXT_TYPE_DEFAULT)) {
+            return "a default context on the MTP file";
+        }
+        if (get_mtp_ctx(fm_full.second.get(), 0)) {
+            return "an MTP context on the main file (the block is skipped)";
+        }
+        llama_model_ptr model_mem = get_model(gguf_trunk.get(), nullptr, seed, stdev, {});
+        if (get_mtp_ctx(model_mem.get(), 0)) {
+            return "an MTP context on a model without the block";
+        }
+        llama_context_ptr ctx_mtp = get_mtp_ctx(fm_mtp.second.get(), 0);
+        if (!ctx_mtp) {
+            return "no MTP context on the MTP file";
+        }
+        common_batch batch(ctx_mtp.get());
+        batch.add(tokens[0], 0, 0, true);
+        if (llama_process(ctx_mtp.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0) {
+            return "an MTP batch without the state decodes";
+        }
+        // draft-mtp on a draft context that is not an MTP context
+        llama_context_ptr ctx_tgt = get_mtp_ctx(model_mem.get(), 0, 64, 1, LLAMA_CONTEXT_TYPE_DEFAULT);
+        common_params_speculative sp;
+        sp.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sp.draft.ctx_tgt = ctx_tgt.get();
+        sp.draft.ctx_dft = ctx_tgt.get();
+        try {
+            common_speculative_ptr spec(common_speculative_init(sp, 1));
+            return "draft-mtp on a default draft context";
+        } catch (const std::exception &) {
+        }
+        // draft-mtp with a target of another arch, which does not export the hidden state
+        gguf_context_ptr gguf_other = get_gguf_ctx(LLM_ARCH_QWEN35MOE, true);
+        llama_model_ptr model_other = get_model(gguf_other.get(), nullptr, seed, stdev, {});
+        llama_context_ptr ctx_other = get_mtp_ctx(model_other.get(), 0, 64, 1, LLAMA_CONTEXT_TYPE_DEFAULT);
+        sp.draft.ctx_tgt = ctx_other.get();
+        sp.draft.ctx_dft = ctx_mtp.get();
+        try {
+            common_speculative_ptr spec(common_speculative_init(sp, 1));
+            return "draft-mtp with a qwen35moe target";
+        } catch (const std::exception & e) {
+            if (std::string(e.what()).find("the MTP model is for 'qwen4exp', the target is 'qwen35moe'") == std::string::npos) {
+                return std::string("draft-mtp with a qwen35moe target: ") + e.what();
+            }
+        }
+        return "OK";
+    });
+
+    // MTP context outputs: one batch in one ubatch is the reference for smaller ubatches, chunks and single tokens, and for the device
+    std::vector<float> h_in;
+    std::vector<float> logits_cpu;
+    std::vector<float> h_out_cpu;
+    for (const auto & devs : devs_list) {
+        const bool cpu = devs.empty();
+        const std::string label = dev_label(devs);
+        report("outputs, splits (" + label + ")", [&]() -> std::string {
+            auto fm = load(path_mtp, devs);
+            if (!cpu && !llama_model_has_longhaul(fm.second.get())) {
+                return "the MTP experts are not on disk";
+            }
+            const size_t n_state = llama_model_n_embd_nextn(fm.second.get());
+            if (h_in.empty()) {
+                h_in.resize(tokens.size()*n_state);
+                std::mt19937 gen(seed);
+                std::normal_distribution<float> dis(0.0f, 1.0f);
+                for (float & v : h_in) {
+                    v = dis(gen);
+                }
+            }
+            llama_context_ptr ctx    = get_mtp_ctx(fm.second.get(), cpu ? 0 : cache_size);
+            llama_context_ptr ctx_16 = get_mtp_ctx(fm.second.get(), cpu ? 0 : cache_size, 16);
+            if (!ctx || !ctx_16) {
+                return "no MTP context";
+            }
+            std::vector<float> logits_ref, h_ref, logits, h;
+            get_mtp_outputs(ctx.get(), tokens, h_in, n_state, tokens.size(), logits_ref, h_ref);
+            const double thold = cpu ? 1e-10 : 1e-4;
+            std::string detail;
+            bool ok = true;
+            struct split { const char * name; llama_context * ctx; uint32_t n_chunk; };
+            for (const split & s : { split{ "ubatch 16", ctx_16.get(), (uint32_t) tokens.size() }, split{ "chunks of 5", ctx.get(), 5u }, split{ "tokens", ctx.get(), 1u } }) {
+                get_mtp_outputs(s.ctx, tokens, h_in, n_state, s.n_chunk, logits, h);
+                const double nl = nmse(logits_ref, logits);
+                const double nh = nmse(h_ref, h);
+                detail += string_format(", %s %.2e/%.2e", s.name, nl, nh);
+                ok = ok && nl <= thold && nh <= thold;
+            }
+            if (cpu) {
+                // the state input moves the outputs: the same tokens with the state rows of other tokens
+                std::vector<float> h_rot(h_in.begin() + n_state, h_in.end());
+                h_rot.insert(h_rot.end(), h_in.begin(), h_in.begin() + n_state);
+                get_mtp_outputs(ctx.get(), tokens, h_rot, n_state, tokens.size(), logits, h);
+                const double nl = nmse(logits_ref, logits);
+                detail += string_format(", other state rows %.2e", nl);
+                ok = ok && nl > 1e-3;
+                logits_cpu = logits_ref;
+                h_out_cpu  = h_ref;
+            } else if (!logits_cpu.empty()) {
+                const double nl = nmse(logits_cpu, logits_ref);
+                const double nh = nmse(h_out_cpu,  h_ref);
+                detail += string_format(", vs. CPU %.2e/%.2e", nl, nh);
+                ok = ok && nl <= 1e-4 && nh <= 1e-4;
+            }
+            return (ok ? "OK" : "") + std::string(" (logits/h NMSE") + detail.substr(1) + ")";
+        });
+    }
+
+    // speculative generation with draft-mtp
+    const std::vector<llama_token> prompt(tokens.begin(), tokens.begin() + 16);
+    const int32_t n_gen = 32;
+    const int32_t n_max = 3;
+    for (const auto & devs : devs_list) {
+        const bool cpu = devs.empty();
+        const std::string label = dev_label(devs);
+        llama_model_ptr model_tgt = get_model(gguf_trunk.get(), nullptr, seed, stdev, devs);
+        llama_context_params tgt_params = llama_context_default_params();
+        tgt_params.n_ctx           = 0;
+        tgt_params.n_threads       = 4;
+        tgt_params.n_threads_batch = 4;
+        tgt_params.n_ubatch        = 64;
+        tgt_params.n_rs_seq        = n_max; // the recurrent layers roll back rejected drafts
+        llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), tgt_params));
+        GGML_ASSERT(ctx_tgt);
+        auto fm = load(path_mtp, devs);
+        llama_context_ptr ctx_dft = get_mtp_ctx(fm.second.get(), cpu ? 0 : cache_size);
+        llama_context_ptr ctx_ref = get_mtp_ctx(fm.second.get(), cpu ? 0 : cache_size);
+        GGML_ASSERT(ctx_dft && ctx_ref);
+
+        const mtp_spec_result greedy = run_mtp_spec(ctx_tgt.get(), nullptr, prompt, n_gen, n_max, 0, false);
+        // the catch-up runs in the batches of the run, the reference in one batch
+        const double thold_catchup = cpu ? 1e-10 : 1e-4;
+        for (const bool backend_sampling : { false, true }) {
+            const std::string bs = backend_sampling ? ", backend sampling" : "";
+            report("greedy = no drafts (" + label + bs + ")", [&]() -> std::string {
+                const mtp_spec_result r = run_mtp_spec(ctx_tgt.get(), ctx_dft.get(), prompt, n_gen, n_max, 0, backend_sampling);
+                const double nmse_catchup = mtp_catchup_nmse(ctx_tgt.get(), ctx_dft.get(), ctx_ref.get(), r);
+                const size_t n_mismatch = count_mtp_draft_mismatches(ctx_tgt.get(), ctx_ref.get(), r);
+                const bool ok = r.seq == greedy.seq && r.n_drafted > 0 && n_mismatch == 0 && nmse_catchup <= thold_catchup;
+                return (ok ? "OK" : "") + string_format(" (same output %d, %zu drafts, %zu drafted, %zu accepted, %zu draft tokens differ from the reference, catch-up NMSE %.2e)",
+                        r.seq == greedy.seq, r.drafts.size(), r.n_drafted, r.n_accepted, n_mismatch, nmse_catchup);
+            });
+        }
+        // forced acceptance: the pending h row follows n_accepted
+        for (const int32_t n_force : { 1, 2, 3 }) {
+            report("forced acceptance of " + std::to_string(n_force) + " (" + label + ")", [&]() -> std::string {
+                const mtp_spec_result r = run_mtp_spec(ctx_tgt.get(), ctx_dft.get(), prompt, n_gen, n_max, n_force, true);
+                const double nmse_catchup = mtp_catchup_nmse(ctx_tgt.get(), ctx_dft.get(), ctx_ref.get(), r);
+                const size_t n_mismatch = count_mtp_draft_mismatches(ctx_tgt.get(), ctx_ref.get(), r);
+                const size_t n_long = std::count_if(r.drafts.begin(), r.drafts.end(), [&](const mtp_draft_call & d) { return (int32_t) d.draft.size() >= n_force; });
+                const bool ok = n_long > 0 && r.n_accepted >= (size_t) n_force*n_long && n_mismatch == 0 && nmse_catchup <= thold_catchup;
+                return (ok ? "OK" : "") + string_format(" (%zu drafts, %zu drafted, %zu accepted, %zu draft tokens differ from the reference, catch-up NMSE %.2e)",
+                        r.drafts.size(), r.n_drafted, r.n_accepted, n_mismatch, nmse_catchup);
+            });
+        }
+    }
+
+    // two sequences in one batch draft as each alone
+    report("two sequences in one batch (CPU)", [&]() -> std::string {
+        llama_model_ptr model_tgt = get_model(gguf_trunk.get(), nullptr, seed, stdev, {});
+        llama_context_ptr ctx_tgt = get_mtp_ctx(model_tgt.get(), 0, 64, 2, LLAMA_CONTEXT_TYPE_DEFAULT);
+        auto fm = load(path_mtp, {});
+        llama_context_ptr ctx_dft = get_mtp_ctx(fm.second.get(), 0, 64, 2);
+        GGML_ASSERT(ctx_tgt && ctx_dft);
+        const std::vector<llama_token> p[2] = {
+            std::vector<llama_token>(tokens.begin(),      tokens.begin() + 20),
+            std::vector<llama_token>(tokens.begin() + 20, tokens.begin() + 47),
+        };
+        // the drafts of the sequences in seqs, the prompts of all of them in one batch
+        auto get_drafts = [&](const std::vector<llama_seq_id> & seqs) {
+            llama_memory_clear(llama_get_memory(ctx_tgt.get()), true);
+            llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+            common_params_speculative sp;
+            sp.types          = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+            sp.draft.n_max    = n_max;
+            sp.draft.ctx_tgt  = ctx_tgt.get();
+            sp.draft.ctx_dft  = ctx_dft.get();
+            common_speculative_ptr spec(common_speculative_init(sp, 2));
+            common_batch batch(ctx_tgt.get());
+            for (llama_seq_id s : seqs) {
+                for (size_t i = 0; i + 1 < p[s].size(); i++) {
+                    batch.add(p[s][i], i, s, false);
+                }
+            }
+            if (llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) || !common_speculative_process(spec.get(), batch)) {
+                throw std::runtime_error("failed to process the prompts");
+            }
+            std::vector<llama_tokens> prompt_tgt(2), res(2);
+            for (llama_seq_id s : seqs) {
+                prompt_tgt[s].assign(p[s].begin(), p[s].end() - 1);
+                common_speculative_get_draft_params(spec.get(), s) = {
+                    /* .drafting = */ true,
+                    /* .n_max    = */ n_max,
+                    /* .pos0     = */ (llama_pos) p[s].size() - 1,
+                    /* .id_last  = */ p[s].back(),
+                    /* .prompt   = */ &prompt_tgt[s],
+                    /* .result   = */ &res[s],
+                };
+            }
+            common_speculative_draft(spec.get());
+            return res;
+        };
+        const auto both = get_drafts({ 0, 1 });
+        const auto a    = get_drafts({ 0 });
+        const auto b    = get_drafts({ 1 });
+        const bool ok = both[0] == a[0] && both[1] == b[1] && (int32_t) a[0].size() == n_max && (int32_t) b[1].size() == n_max;
+        return (ok ? "OK" : "") + string_format(" (draft lengths %zu, %zu)", a[0].size(), b[1].size());
+    });
+
+    std::filesystem::remove(path_full);
+    std::filesystem::remove(path_mtp);
     return all_ok ? 0 : 1;
 }
 
@@ -4424,7 +5206,8 @@ int main(int argc, char ** argv) {
         ret = test_longhaul_bailingmoe3(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_state_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
-        return test_qwen4exp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_qwen4exp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        return test_qwen4exp_mtp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;
