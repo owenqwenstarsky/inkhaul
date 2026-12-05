@@ -196,6 +196,14 @@ struct llama_layer {
     struct ggml_tensor * ple_norm_query = nullptr;
     struct ggml_tensor * ple_norm_conv  = nullptr;
     struct ggml_tensor * ple_conv1d     = nullptr;
+
+    // qwen4exp: the MTP (NextN) block, on the layers after the trunk
+    struct ggml_tensor * nextn_eh_proj      = nullptr; // [2*n_embd, n_embd]: [enorm(token embd) ; hnorm(h)] to the block input
+    struct ggml_tensor * nextn_enorm        = nullptr;
+    struct ggml_tensor * nextn_hnorm        = nullptr;
+    struct ggml_tensor * nextn_hc_head_norm = nullptr; // the block's own final hyper-connection mixer
+    struct ggml_tensor * nextn_hc_head_down = nullptr;
+    struct ggml_tensor * nextn_hc_head_up   = nullptr;
 };
 
 struct llama_device {
@@ -293,6 +301,9 @@ struct llama_model {
     // per-tensor scale and input scale of the LM head
     struct ggml_tensor * output_s    = nullptr;
     struct ggml_tensor * output_in_s = nullptr;
+
+    // the file has the MTP (NextN) block but no trunk layers, so only an MTP context can run it
+    bool nextn_only = false;
 
     // qwen4exp: the final hyper-connection mixer, in place of output_norm
     struct ggml_tensor * hc_head_norm = nullptr;

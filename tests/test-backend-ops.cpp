@@ -11610,6 +11610,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260,  n_tokens, 8192, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 8192, n_tokens, 256,  {1, 1}, {1, 1}));
     }
+    // the Qwen4-35B-A3B PLE conv: 8192 channels, kernel 4, dilation 3 (9 history tokens), as im2col then one [4, 1] matmul per channel
+    for (auto [n_tokens, n_seqs] : std::vector<std::pair<int64_t, int64_t>>{ {1, 1}, {64, 1}, {16, 2}, {512, 1} }) {
+        test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {9 + n_tokens, 1, 8192*n_seqs, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+        for (ggml_type type : {GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1, n_tokens, 4, {8192, n_seqs}, {1, 1}));
+        }
+    }
 
     test_cases.emplace_back(new test_round_nvfp4());
     test_cases.emplace_back(new test_round_nvfp4({128, 12, 7, 2}, true));

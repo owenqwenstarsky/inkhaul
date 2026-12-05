@@ -4,7 +4,7 @@ Goal: run [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35
 
 Constraints: the model is not downloaded or run. All checks are code-level tests that run in memory (random tiny models, synthetic conversions) plus the existing Metal test binaries. GGUF headers and HF config / tokenizer / template files may be read over HTTP (no weights). Commits follow AGENTS.md (`Assisted-by:` trailer, each one approved by you, nothing pushed).
 
-Status: implemented (2026-12-04), not committed. No model was downloaded or run. See section 13 for what changed from the plan and the test results.
+Status: implemented (2026-12-04) in `4ce3ae330`. The PLE conv port (D6, section 13.6) came later and is not committed. No model was downloaded or run. See section 13 for what changed from the plan and the test results.
 
 Reference trees:
 - Fork: `HEAD` (`8b926f5`). It has full `qwen4exp` support from QWEN38_PLAN.md (runtime, LongHaul, converter, chat, vision).
@@ -71,7 +71,7 @@ The template (`tokenizer-compat/chat_template.jinja`, also embedded in the GGUFs
 | `mtp-Qwen4-35B-A3B-{BF16,Q8_0,Q4_K_M}.gguf` | 3.8 / 2.0 / 1.3 GB | `block_count = 41`, only `blk.40.*` + `token_embd` / `output`, `nextn_predict_layers = 1` |
 | `imatrix-Qwen4-35B-A3B.gguf` | | not a model |
 
-In every quant `hc_*`, `ssm_beta_alpha`, `ple_conv1d` and the indexer projections are BF16, HC norms are F32. The fork already handles these types: the HC down/up weights go through `build_lora_mm` (BF16 mul_mat), the fused `DSV4_HC_PRE/POST` ops only take F32 activations, and `build_ple` casts a non-F32 `ple_conv1d` tap to F32 (`src/models/qwen4exp.cpp:1392`). Each file is one shard (no split).
+In every quant `hc_*`, `ssm_beta_alpha`, `ple_conv1d` and the indexer projections are BF16, HC norms are F32. The fork already handles these types: the HC down/up weights go through `build_lora_mm` (BF16 mul_mat), the fused `DSV4_HC_PRE/POST` ops only take F32 activations, and `build_ple` casts a non-F32 `ple_conv1d` tap to F32 (`src/models/qwen4exp.cpp:1392`; after 13.6 the BF16 kernel is a matmul weight and there is no cast). Each file is one shard (no split).
 
 `-hf` resolution already skips `imatrix*` and `mtp-*` files and picks the `mmproj-` file (`common/download.cpp:746,773`).
 
@@ -122,9 +122,9 @@ Not in `74e7f4465` but upstream since the fork's `qwen4exp` port: `7dca4a8da` "q
 | D1 | **No new arch.** Qwen4 runs as `qwen4exp`. All runtime changes go into the existing files. | The GGUFs say `qwen4exp`, and upstream did the same. |
 | D2 | **`"qwen4"` pre-tokenizer = `QWEN35` regex + `ignore_merges = true` + `clean_spaces = false`**, as upstream. No new `LLAMA_VOCAB_PRE_TYPE_*` value. | Same regex. `ignore_merges` matches tiktoken. NFC is not applied on the BPE path anyway (1.3). |
 | D3 | **Port the dense FFN path** (`n_expert == 0`) and the `max(n_expert_used, 1)` guard, with `FFN_GATE/UP/DOWN` in gguf-py. LongHaul does not apply to a dense file (it has no experts). | About 20 lines, keeps `qwen4exp.cpp` close to upstream, and a dense Qwen4 (`Qwen4ForConditionalGeneration` is registered upstream) would load. Not needed for 35B-A3B. Drop it if you want the minimal change. |
-| D4 | **MTP stays out of scope.** `mtp-*.gguf` and `--spec-type draft-mtp` are not supported. `-hf` already skips the sidecar. The converter keeps dropping `mtp.*`. | Same as D5 / D7 of QWEN38_PLAN.md: the fork removed MTP drafting on purpose. The README of the repo advertises MTP, so docs must say it is not supported here. |
+| D4 | **MTP stays out of scope.** (Superseded: MTP drafting from `mtp-*.gguf` with `--spec-type draft-mtp` is added by [MTP_PLAN.md](MTP_PLAN.md).) `mtp-*.gguf` and `--spec-type draft-mtp` are not supported. `-hf` already skips the sidecar. The converter keeps dropping `mtp.*`. | Same as D5 / D7 of QWEN38_PLAN.md: the fork removed MTP drafting on purpose. The README of the repo advertises MTP, so docs must say it is not supported here. |
 | D5 | **No `LLM_TYPE_35B_A3B`.** `print_info` shows the unknown type, as for Qwen3.8. | The fork removed per-model `LLM_TYPE_*` entries for these archs (Q12 of QWEN35_PLAN.md). Cosmetic only. |
-| D6 | **Do not port `7dca4a8da` (PLE conv simplification) in this work.** List it as a follow-up. | The fork's 4-tap conv is tested (chunked = single-shot, replay, CPU = Metal) and handles BF16. The rewrite changes the tensor's load shape and buffer-type op and needs its own tests. It runs once per token on one layer, so the gain is small. |
+| D6 | **Do not port `7dca4a8da` (PLE conv simplification) in this work.** List it as a follow-up. | The fork's 4-tap conv is tested (chunked = single-shot, replay, CPU = Metal) and handles BF16. The rewrite changes the tensor's load shape and buffer-type op and needs its own tests. It runs once per token on one layer, so the gain is small. **Changed later on request: ported, see 13.6.** |
 | D7 | **Chat: port the upstream `qwen3-coder` change as is** (compact-think probe, `tool` role delimiter) and the server `"off"` mapping. No new parser. | The probe renders the template with thinking off and checks for a trailing `<think></think>`, so Qwen 3.5 / 3.8 behavior does not change. |
 | D8 | **Template file:** `models/templates/Qwen4-35B-A3B.jinja` = upstream's file, checked byte for byte against HF `tokenizer-compat/chat_template.jinja` and the GGUF's `tokenizer.chat_template`. | Same name as upstream, so later test ports apply. |
 | D9 | **Vision needs no C++ work.** Register the vision class names in the converter. The existing `test-mtmd-impl` case uses projection dim 2560; add a 2048 case. | The mmproj header is the Qwen3.8 layout with a smaller output. |
@@ -236,8 +236,7 @@ No code change is expected (`qwen4exp` blocks already create the experts with `T
 
 ## 10. Out of scope
 
-- MTP drafting and `mtp-*.gguf` (D4).
-- The PLE conv rewrite `7dca4a8da` (D6).
+- MTP drafting and `mtp-*.gguf` (D4). Done later, see [MTP_PLAN.md](MTP_PLAN.md).
 - Audio input (the template renders audio parts, but there is no audio encoder in the release) and video input.
 - Contexts above what is tested: 1M is native (no YaRN), but long-context QSA numerics are only checked on the tiny models.
 - `-sm tensor`, FP8 KV cache (rejected for `qwen4exp` already), CUDA runs.
@@ -251,7 +250,7 @@ No code change is expected (`qwen4exp` blocks already create the experts with `T
 - **`ignore_merges` parity.** If Phase 0 step 3 finds a mismatch with tiktoken, the fix is in the BPE session, not in this plan's scope; stop and report.
 - **BF16 on older Macs.** HC, `ssm_beta_alpha`, `ple_conv1d` and the indexer weights are BF16 in every file. On a GPU without BF16 matmul support those ops fall back to the CPU. Check `has_bfloat` on your Mac before claiming the speed numbers.
 - **Default context is 1M.** Without `-c` or `--fit`, the KV cache alone is 20 GiB.
-- **Model card mismatch.** The card's `llama serve` and `--spec-type draft-mtp` commands are upstream's. Users copying them will hit the MTP gap; the docs must say so.
+- **Model card mismatch.** The card's `llama serve` and `--spec-type draft-mtp` commands are upstream's. Users copying them will hit the MTP gap; the docs must say so. (MTP_PLAN.md adds `draft-mtp`; the `mtp-*.gguf` file must still be given with `-md`.)
 - **Size of the change.** About 60 lines of C++ in `src/` and `common/` + `tools/`, about 40 of Python, about 250 lines of template, and about 400 lines of tests. Small compared with Qwen3.8.
 
 ---
@@ -266,6 +265,7 @@ No code change is expected (`qwen4exp` blocks already create the experts with `T
 | 3 | `conversion/{__init__.py,qwen4exp.py}`, `gguf-py/gguf/constants.py`, `tests/test_conversion_qwen4exp.py`, maybe `convert_hf_to_gguf_update.py` / `conversion/base.py` |
 | 4 | `tests/test-llama-archs.cpp`, `tests/test-mtmd-impl.cpp` (D9) |
 | 5 | `README.md`, `docs/longhaul.md`, `docs/multimodal.md`, `docs/function-calling.md`, `docs/speculative.md`, `tools/server/README.md`, this file |
+| D6 (13.6) | `src/models/qwen4exp.cpp`, `src/llama-arch.cpp`, `tests/test-llama-archs.cpp`, `tests/test-backend-ops.cpp`, this file |
 
 No change was needed in `convert_hf_to_gguf_update.py` or `conversion/base.py` (the hash hits the existing `qwen35` entry).
 
@@ -273,7 +273,7 @@ No change was needed in `convert_hf_to_gguf_update.py` or `conversion/base.py` (
 
 ## 13. Implementation notes (2026-12-04)
 
-All phases are done. Nothing is committed. D3, D4 and D6 use the recommended options (the questions were not answered).
+All phases are done and committed in `4ce3ae330`. D3, D4 and D6 use the recommended options (the questions were not answered). D6 was changed later on request (13.6).
 
 ### 13.1 Changes from the plan
 
@@ -320,7 +320,26 @@ The two Q4_K_M groups (down Q6_K in layers 0-4, 7, 10, ..., 31, 34-39; down Q4_K
 ### 13.5 Follow-ups
 
 - Compare a few tokens with the HF reference when a real run is allowed (11, first item).
-- Port `7dca4a8da` (D6).
-- MTP drafting (D4).
+- MTP drafting (D4). Done, see [MTP_PLAN.md](MTP_PLAN.md).
 - Make `--vocab-only` work for `qwen4exp` (skip the PLE constants when there are no weights).
 - Document or relax the transformers 5 need for real Qwen4 conversions.
+
+### 13.6 PLE conv port (D6 changed, 2026-12-04)
+
+Upstream `7dca4a8da` "qwen4exp : simplify the PLE conv graph" is ported. Not committed.
+
+- **Graph:** `build_ple` does the depthwise conv with one `ggml_im2col` (each channel is one 1D input, dilation = n-gram size) and one batched `ggml_mul_mat` against the `[kern, 1, hc_dim]` kernel. Before, it used kern passes of view + transpose copy + kernel column copy + cast + mul + add. The `ggml_cont` before the final reshape is also gone (the tensor is contiguous after the permute copy).
+- **Load:** `ple_conv1d` loads as `[kern, 1, hc_dim]` with `TENSOR_ALLOW_RESHAPE`. Files keep `[kern, hc_dim]`, so the converter and the GGUFs do not change. The BF16 kernel goes to the matmul as is, with no cast.
+- **Buffer type:** the `LLM_TENSOR_PLE_CONV1D` op in `src/llama-arch.cpp` is `GGML_OP_MUL_MAT` (was `GGML_OP_SSM_CONV`), so the loader puts the kernel where the device supports that matmul. `qwen4exp` does not support `-sm tensor`, so the op affects only the buffer choice.
+- **Difference from upstream:** the same code, with comments that tell the layouts. Upstream keeps the old "sum of shifted copies" comment.
+
+Checks (no real model run):
+
+- **Old vs new, one-off.** A scratch harness loaded the tiny `qwen4exp` models (MoE, dense, and copies with a 2D BF16 or F16 kernel, as in the real files) with the old and the new `libllama`. It compared the logits of 128 tokens in 6 batch layouts: one ubatch, ubatch 7, one token at a time, replay (`n_rs_seq = 2`) with ubatch 7 and per token, and two sequences in ubatches of 16.
+  - CPU, F32 and F16 kernels: equal (difference 0).
+  - Metal, all kernel types: NMSE at most 6e-15.
+  - CPU, BF16 kernel: NMSE 4.2e-9. The CPU BF16 matmul rounds the activations to BF16, and the old code multiplied in F32.
+- **`test-llama-archs -a qwen4exp`:** two new cases load the model from a file with the kernel in the converter layout `[kern, hc_dim]`, in F32 (NMSE 0) and BF16 (NMSE 5.7e-8 on MTL0, 2.2e-8 on CPU). They fail ("failed to create llama model") when `TENSOR_ALLOW_RESHAPE` is removed. All other cases stay OK on MTL0 and CPU.
+- **`test-backend-ops` (MTL0):** new cases with the real shapes (8192 channels, kernel 4, dilation 3, 9 history tokens): `IM2COL` for 1, 64 and 512 tokens and for 2 sequences of 16, and the `[4, 1]` per-channel `MUL_MAT` in BF16, F16 and F32. All pass, as does the full `MUL_MAT` set.
+- **`test-llama-context`** on the `qwen4exp` models: 2 of 2 pass. With `GGML_SCHED_DEBUG_REALLOC=1` it still aborts in `case_multi_seq_split_replay`, the known failure from before.
+- **Not checked:** speed (no real model). The math is checked against the old code, not against the HF reference.

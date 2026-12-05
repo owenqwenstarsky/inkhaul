@@ -48,7 +48,7 @@ struct llama_hparams {
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
     uint32_t n_layer_all;
-    uint32_t n_layer_nextn = 0; // MTP blocks at the end of the file, loaded but not run
+    uint32_t n_layer_nextn = 0; // MTP blocks at the end of the file, run only by an MTP context (qwen4exp)
     uint32_t n_expert = 0;
 
     // layer il reads the KV cache of layer kv_source_impl[il] (own cache if equal to il)
@@ -231,6 +231,10 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
+    // width of the NextN (MTP) hidden state rows, t_h_nextn (0 = use n_embd_out())
+    // qwen4exp: the hc-wide residual, wider than the output embedding
+    uint32_t n_embd_nextn_impl = 0;
+
     uint32_t dflash_block_size = 0;
 
     // each sequence is paired with an unconditional one
@@ -309,6 +313,9 @@ struct llama_hparams {
 
     // dimension of output embeddings
     uint32_t n_embd_out() const;
+
+    // dimension of the NextN (MTP) hidden state rows
+    uint32_t n_embd_nextn() const;
 
     // dimension of key/value embeddings for each head (per layer)
     uint32_t n_embd_head_k(uint32_t il = 0) const;
