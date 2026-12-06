@@ -1229,7 +1229,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         }
 
         // sarvam: the MoE config with the Sarvam-30B shape
-        for (const auto [moe, sarvam] : { std::pair{false, false}, std::pair{true, false}, std::pair{true, true} }) {
+        for (const auto & [moe, sarvam] : { std::pair{false, false}, std::pair{true, false}, std::pair{true, true} }) {
             if (moe && !moe_implemented(arch)) {
                 continue;
             }
