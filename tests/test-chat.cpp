@@ -3918,6 +3918,257 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // GLM-5.3-Flash: GLM-4.7 tool call format, the generation prompt always opens the think block (no enable_thinking switch)
+    {
+        const char * path = "models/templates/GLM-5.3-Flash.jinja";
+        auto tst = peg_tester(path, detailed_debug);
+
+        // the expected prompts are the HF template rendered by transformers (jinja2)
+        const auto render = [&](const std::vector<common_chat_msg> & messages, const std::map<std::string, std::string> & kwargs, bool thinking) {
+            auto tmpls = read_templates(path);
+            common_chat_templates_inputs inputs;
+            inputs.messages             = messages;
+            inputs.enable_thinking      = thinking;
+            inputs.chat_template_kwargs = kwargs;
+            return common_chat_templates_apply(tmpls.get(), inputs);
+        };
+        const std::string bos = "[gMASK]<sop><|system|>Reasoning Effort: ";
+
+        // enable_thinking does not change the prompt, the think block is always opened
+        for (const bool thinking : { true, false }) {
+            auto params = render({ message_user }, {}, thinking);
+            assert_equals(COMMON_CHAT_FORMAT_PEG_NATIVE, params.format);
+            assert_equals(std::string("<|assistant|><think>"), params.generation_prompt);
+            assert_equals(bos + "Max<|user|>Hey there!<|assistant|><think>", params.prompt.str());
+        }
+
+        // reasoning_effort low and high are honored, any other value renders the default Max
+        for (const auto & [effort, level] : std::vector<std::pair<std::string, std::string>>{
+                { "low", "Low" }, { "medium", "Max" }, { "high", "High" }, { "max", "Max" },
+            }) {
+            auto params = render({ message_user }, { { "reasoning_effort", "\"" + effort + "\"" } }, true);
+            assert_equals(bos + level + "<|user|>Hey there!<|assistant|><think>", params.prompt.str());
+        }
+
+        // a tool call with a number and a string arg, then the tool response turn
+        {
+            common_chat_msg tool_msg;
+            tool_msg.role         = "tool";
+            tool_msg.content      = "42";
+            tool_msg.tool_call_id = "call_1";
+            auto params = render({
+                    message_user,
+                    simple_assist_msg("", "Planning", "special_function", R"({"arg1": 1, "path": "a b"})", "call_1"),
+                    tool_msg,
+                }, {}, true);
+            assert_equals(bos + "Max<|user|>Hey there!<|assistant|><think>Planning</think>"
+                "<tool_call>special_function<arg_key>arg1</arg_key><arg_value>1</arg_value><arg_key>path</arg_key><arg_value>a b</arg_value></tool_call>"
+                "<|observation|><tool_response>42</tool_response><|assistant|><think>", params.prompt.str());
+        }
+
+        // clear_thinking drops the reasoning of turns before the last user message
+        {
+            common_chat_msg user2 = message_user;
+            user2.content = "Again";
+            const std::vector<common_chat_msg> history = { message_user, simple_assist_msg("Hello!", "R1"), user2 };
+            assert_equals(bos + "Max<|user|>Hey there!<|assistant|><think>R1</think>Hello!<|user|>Again<|assistant|><think>",
+                render(history, {}, true).prompt.str());
+            assert_equals(bos + "Max<|user|>Hey there!<|assistant|><think></think>Hello!<|user|>Again<|assistant|><think>",
+                render(history, { { "clear_thinking", "true" } }, true).prompt.str());
+        }
+
+        // a string arg and a JSON arg in one call
+        {
+            static common_chat_tool write_tool{
+                "write_file", "Writes a file",
+                R"({"type":"object","properties":{"path":{"type":"string"},"options":{"type":"object"}},"required":["path","options"]})",
+            };
+            tst.test(
+                   "I'm\nthinking</think>"
+                   "<tool_call>write_file"
+                   "<arg_key>path</arg_key><arg_value>notes/a b.txt</arg_value>"
+                   "<arg_key>options</arg_key><arg_value>{\"append\": true, \"mode\": 420}</arg_value>"
+                   "</tool_call>")
+                .enable_thinking(true)
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .tools({ write_tool })
+                .expect_reasoning("I'm\nthinking")
+                .expect_tool_calls({{ "write_file", R"({"path": "notes/a b.txt", "options": {"append": true, "mode": 420}})", {} }})
+                .expect_reconstruction()
+                .run();
+        }
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        // an empty think block still splits off the content
+        tst.test("</think>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist)
+            .run();
+
+        tst.test(
+               "I'm\nthinking</think>"
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "I'm\nthinking</think>"
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>"
+               "<tool_call>special_function_with_opt"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "<arg_key>arg2</arg_key><arg_value>2</arg_value>"
+               "</tool_call>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({
+                special_function_tool, special_function_tool_with_optional_param
+        })
+            .expect_reasoning("I'm\nthinking")
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .expect_reconstruction()
+            .run();
+
+        // a tool with no required args, the model emits no arg tags
+        {
+            static common_chat_tool no_args_tool{
+                "read_file_diff_md", "Reads a file diff",
+                R"({"type":"object","properties":{"review_id":{"type":"string"},"file_id":{"type":"string"}}})",
+            };
+            tst.test(
+                   "Let me read the diff content."
+                   "</think>"
+                   "<tool_call>read_file_diff_md</tool_call>")
+                .enable_thinking(true)
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .tools({ no_args_tool })
+                .expect_reasoning("Let me read the diff content.")
+                .expect_tool_calls({{ "read_file_diff_md", "{}", {} }})
+                .expect_reconstruction()
+                .run();
+        }
+    }
+
+    // Hy4-flash: <think:opensource> is open at the generation prompt, the tool calls use the GLM-4.6 layout:
+    // <tool_calls:opensource><tool_call:opensource>name<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>
+    // the reasoning effort is a template kwarg: high (default), max or no_think
+    {
+        auto tst = peg_tester("models/templates/tencent-Hy4-flash.jinja", detailed_debug);
+
+        // reasoning with content, the default effort
+        tst.test("I'm\nthinking</think:opensource>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("I'm\nthinking</think:opensource>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .chat_template_kwargs({ { "reasoning_effort", "\"max\"" } })
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        // the template ignores enable_thinking: the think block stays open, the reasoning is still split off
+        // (--reasoning off does not turn thinking off, the docs name reasoning_effort no_think)
+        tst.test("I'm\nthinking</think:opensource>Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        // no_think: the generation prompt has an empty think block
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .chat_template_kwargs({ { "reasoning_effort", "\"no_think\"" } })
+            .expect(message_assist)
+            .expect_reconstruction()
+            .run();
+
+        // tool call with reasoning
+        tst.test(
+               "I'm\nthinking</think:opensource>"
+               "<tool_calls:opensource><tool_call:opensource>special_function"
+               "<arg_key:opensource>arg1</arg_key:opensource><arg_value:opensource>1</arg_value:opensource>"
+               "</tool_call:opensource></tool_calls:opensource>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        // tool call without reasoning
+        tst.test(
+               "<tool_calls:opensource><tool_call:opensource>special_function"
+               "<arg_key:opensource>arg1</arg_key:opensource><arg_value:opensource>1</arg_value:opensource>"
+               "</tool_call:opensource></tool_calls:opensource>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .chat_template_kwargs({ { "reasoning_effort", "\"no_think\"" } })
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_reconstruction()
+            .run();
+
+        // parallel calls, a string value as is and a non-string value as JSON
+        tst.test(
+               "I'm\nthinking</think:opensource>"
+               "<tool_calls:opensource>"
+               "<tool_call:opensource>python"
+               "<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>print(\"hi\")\nprint(2)</arg_value:opensource>"
+               "</tool_call:opensource>"
+               "<tool_call:opensource>special_function_with_opt"
+               "<arg_key:opensource>arg1</arg_key:opensource><arg_value:opensource>1</arg_value:opensource>"
+               "<arg_key:opensource>arg2</arg_key:opensource><arg_value:opensource>2</arg_value:opensource>"
+               "</tool_call:opensource>"
+               "</tool_calls:opensource>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({ python_tool, special_function_tool_with_optional_param })
+            .expect_reasoning("I'm\nthinking")
+            .expect_tool_calls({
+                { "python", R"J({"code": "print(\"hi\")\nprint(2)"})J", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .expect_reconstruction()
+            .run();
+
+        // a JSON schema after the reasoning
+        tst.test(
+               "I need to output the invoice details in JSON</think:opensource>"
+               R"({"amount": 123.45, "date": "2025-12-03"})")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // Spark2.5 uses tagged arguments with forced-open thinking.
     {
         auto tst = peg_tester("models/templates/Spark2.5.jinja", detailed_debug);
@@ -4066,6 +4317,126 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             GGML_ASSERT(!got_out_of_range && "throw path crashed with out_of_range (input.substr in effective_input space)");
             GGML_ASSERT(got_runtime_error  && "throw path should produce std::runtime_error with parse position");
         }
+    }
+
+    // Ling 2.0 (bailingmoe2): JSON tool calls in <tool_call> tags, handled by the autoparser
+    {
+        auto tst = peg_tester("models/templates/inclusionai-Ling-mini-2.0.jinja", detailed_debug);
+
+        tst.test("Hello, world!\nWhat's up?").expect(message_assist).run();
+
+        tst.test(
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+
+        tst.test(
+               "Hello, world!\nWhat's up?\n<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call_content)
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>\n"
+               "<tool_call>\n"
+               "{\"name\": \"special_function_with_opt\", \"arguments\": {\"arg1\": 1, \"arg2\": 2}}\n"
+               "</tool_call>")
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+    }
+
+    // Sarvam-30B (bailingmoe2): <think> block, then GLM-style <arg_key>/<arg_value> tool calls, handled by the autoparser
+    {
+        const char * path = "models/templates/sarvamai-sarvam-30b.jinja";
+        auto tst = peg_tester(path, detailed_debug);
+
+        for (const bool thinking : { true, false }) {
+            auto tmpls = read_templates(path);
+            common_chat_templates_inputs inputs;
+            inputs.messages        = { message_user };
+            inputs.enable_thinking = thinking;
+            auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            assert_equals(COMMON_CHAT_FORMAT_PEG_NATIVE, params.format);
+            assert_equals(true, params.supports_thinking);
+            assert_equals(std::string("<|start_of_turn|><|assistant|>\n"), params.generation_prompt);
+            // thinking off: the template ends the user turn with <|nothink|>
+            assert_equals(!thinking, params.prompt.str().find("<|nothink|><|end_of_turn|>") != std::string::npos);
+        }
+
+        tst.test("<think>I'm\nthinking</think>\nHello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("<think></think>\nHello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist)
+            .run();
+
+        tst.test(
+               "<think>I'm\nthinking</think>\n"
+               "<tool_call>special_function\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test(
+               "<think></think>\nHello, world!\nWhat's up?\n"
+               "<tool_call>special_function\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_content)
+            .run();
+
+        tst.test(
+               "<think></think>\n"
+               "<tool_call>special_function\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "</tool_call>\n"
+               "<tool_call>special_function_with_opt\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "<arg_key>arg2</arg_key>\n<arg_value>2</arg_value>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        // a string argument is not JSON in the template
+        tst.test(
+               "<think></think>\n"
+               "<tool_call>get_time\n"
+               "<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .expect_tool_calls({ { "get_time", R"({"city": "Paris"})", "" } })
+            .run();
     }
 
     // Ling 3.0 and Ling 3.2 (Bailing V3) dedicated parser
@@ -5512,6 +5883,105 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
+// Hy4-flash renders, written from the template:
+// - tools: the tools prompt and the effort in the leading system turn, the reasoning of a tool call turn is kept,
+//   the tool responses follow the order of the tool calls, a non-string argument is JSON
+// - no tools and no_think: a system turn for the effort, the history and the generation prompt get empty think blocks
+static void test_hy4_flash_render() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string HS = "<\uff5chy_start:opensource\uff5c>";
+    const std::string HM = "<\uff5chy_middle:opensource\uff5c>";
+    const std::string HE = "<\uff5chy_end:opensource\uff5c>";
+    const std::string RM = "<\uff5creasoning_mode:opensource\uff5c>reasoning_effort:";
+
+    auto tmpls = read_templates("models/templates/tencent-Hy4-flash.jinja");
+
+    {
+        common_chat_msg system_msg;
+        system_msg.role    = "system";
+        system_msg.content = "You are a helpful assistant.";
+
+        common_chat_msg assist_msg = simple_assist_msg("", "Let me check", "special_function", "{\"arg1\": 1}", "call0");
+        assist_msg.tool_calls.push_back({ "python", "{\"code\": \"print(42)\"}", "call1" });
+
+        common_chat_msg tool_msg1;
+        tool_msg1.role         = "tool";
+        tool_msg1.tool_call_id = "call1";
+        tool_msg1.content      = "42";
+        common_chat_msg tool_msg0;
+        tool_msg0.role         = "tool";
+        tool_msg0.tool_call_id = "call0";
+        tool_msg0.content      = "ok";
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { system_msg, message_user, assist_msg, tool_msg1, tool_msg0 };
+        inputs.tools    = { special_function_tool };
+        inputs.add_generation_prompt = true;
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+
+        // the JSON of the tool comes from the template engine, the rest from the template text
+        const size_t tools_beg = prompt.find("<tools>\n");
+        const size_t tools_end = prompt.find("\n</tools>");
+        if (tools_beg == std::string::npos || tools_end == std::string::npos) {
+            throw std::runtime_error("no tools block in the Hy4-flash prompt: " + prompt);
+        }
+        const std::string tool_json = prompt.substr(tools_beg + 8, tools_end - tools_beg - 8);
+        const json tool = json::parse(tool_json);
+        assert_equals(std::string("special_function"), tool.at("name").get<std::string>());
+        assert_equals(json::parse(special_function_tool.parameters).dump(), tool.at("parameters").dump());
+
+        const std::string expected =
+            HS + "system" + HM +
+                "# Tools\n\nYou may call one or more functions to assist with the user query."
+                "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
+                "\n<tools>\n" + tool_json + "\n</tools>\n\n"
+                "For function call returns, you should first print <tool_calls:opensource>"
+                "\nFor each function call, you should return object like:\n"
+                "<tool_call:opensource>{function-name}"
+                "<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource>"
+                "<arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>"
+                "...</tool_call:opensource>"
+                "\nAt the end of function call returns, you should print </tool_calls:opensource>"
+                "\n\nYou are a helpful assistant." + RM + "high" + HE +
+            HS + "user" + HM + message_user.content + HE +
+            HS + "assistant" + HM + "<think:opensource>Let me check</think:opensource>"
+                "<tool_calls:opensource>"
+                "<tool_call:opensource>special_function"
+                "<arg_key:opensource>arg1</arg_key:opensource><arg_value:opensource>1</arg_value:opensource>"
+                "</tool_call:opensource>"
+                "<tool_call:opensource>python"
+                "<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>print(42)</arg_value:opensource>"
+                "</tool_call:opensource>"
+                "</tool_calls:opensource>" + HE +
+            HS + "tool" + HM +
+                "<tool_response:opensource>ok</tool_response:opensource>"
+                "<tool_response:opensource>42</tool_response:opensource>" + HE +
+            HS + "assistant" + HM + "<think:opensource>";
+        assert_equals(expected, prompt);
+    }
+
+    {
+        common_chat_msg user_msg;
+        user_msg.role    = "user";
+        user_msg.content = "Bye";
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user, simple_assist_msg("Hi there", "greeting"), user_msg };
+        inputs.chat_template_kwargs = { { "reasoning_effort", "\"no_think\"" } };
+        inputs.add_generation_prompt = true;
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+
+        const std::string expected =
+            HS + "system" + HM + RM + "no_think" + HE +
+            HS + "user" + HM + message_user.content + HE +
+            HS + "assistant" + HM + "<think:opensource></think:opensource>Hi there" + HE +
+            HS + "user" + HM + "Bye" + HE +
+            HS + "assistant" + HM + "<think:opensource></think:opensource>";
+        assert_equals(expected, prompt);
+    }
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -5946,8 +6416,10 @@ static void test_reasoning_effort_caps() {
 
     assert_supports_effort("models/templates/thinkingmachines-Inkling-2-Small.jinja", true);
     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
+    assert_supports_effort("models/templates/tencent-Hy4-flash.jinja", true);
     assert_supports_effort("models/templates/upstage-Solar-Open-100B.jinja", true);
     assert_supports_effort("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", true);
+    assert_supports_effort("models/templates/GLM-5.3-Flash.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
     assert_supports_effort("models/templates/Qwen3.8-Flash-Next.jinja", true);
@@ -5959,6 +6431,8 @@ static void test_reasoning_effort_caps() {
     };
 
     assert_effort_levels("models/templates/tencent-Hy3.jinja", { "low", "high" });
+    // Hy4-flash also has no_think, which is not a standard level; none turns thinking off and is not listed
+    assert_effort_levels("models/templates/tencent-Hy4-flash.jinja", { "high", "max" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
@@ -5966,6 +6440,8 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", { "none", "low", "medium" });
     assert_effort_levels("models/templates/Qwen3.8-Flash-Next.jinja", { "low", "medium", "xhigh" });
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
+    // GLM-5.3-Flash falls back to max, so max renders as an unknown level
+    assert_effort_levels("models/templates/GLM-5.3-Flash.jinja", { "low", "high" });
 
     auto assert_effort_rejected = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -5973,9 +6449,11 @@ static void test_reasoning_effort_caps() {
     };
 
     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
+    assert_effort_rejected("models/templates/tencent-Hy4-flash.jinja", { "minimal", "low", "medium", "xhigh" });
     assert_effort_rejected("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", {});
     assert_effort_rejected("models/templates/Qwen3.8-Flash-Next.jinja", { "minimal", "high", "max" });
     assert_effort_rejected("models/templates/Qwen4-35B-A3B.jinja", { "minimal", "medium", "max" });
+    assert_effort_rejected("models/templates/GLM-5.3-Flash.jinja", {});
 }
 
 // Qwen3.8-Flash-Next: past turns keep their thinking unless preserve_thinking is false, and the effort sets the system text
@@ -6331,6 +6809,7 @@ int main(int argc, char ** argv) {
         test_flint_template();
         test_qwen4_template();
         test_reasoning_effort_off();
+        test_hy4_flash_render();
         test_prompt_parts();
         test_chat_session();
         test_qwen4_chat_session();

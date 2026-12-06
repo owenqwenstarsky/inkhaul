@@ -11,7 +11,7 @@
 #define LLAMA_MAX_LAYERS  512
 #define LLAMA_MAX_EXPERTS 1024 // Kimi K3
 #define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
-#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
+#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp, hy_v4_flash (all Engram modules)
 
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
@@ -62,6 +62,13 @@ struct llama_hparams {
     // indexer layers (1) choose the key pool, the other sparse layers (0) select from the pool of the preceding indexer
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
 
+    // mHC residual streams (glm5-next), dsv4_hc_mult is below
+    uint32_t dsv4_hc_sinkhorn_iters = 0;
+    float    dsv4_hc_eps            = 0.0f;
+
+    // hy_v4_flash: scale of the hyper-connection post gate
+    float    hc_magnitude = 0.0f;
+
     // different head size for full_attention and SWA layers
     uint32_t n_embd_head_k_full; // dimension of keys (d_k). d_q is assumed to be the same, but there are n_head q heads, and only n_head_kv k-v heads
     uint32_t n_embd_head_v_full; // dimension of values (d_v) aka n_embd_head
@@ -104,6 +111,7 @@ struct llama_hparams {
     bool     expert_router_f32    = false;   // compute the router logits in F32
 
     float f_norm_rms_eps;
+    float f_norm_eps = 0.0f; // LayerNorm, only the glm5-next indexer keys use it
 
     float f_final_logit_softcapping  = 30.0f;
 
@@ -159,6 +167,7 @@ struct llama_hparams {
     std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp_shexp; // shared expert
 
     // kimi-k3
+    uint32_t n_expert_latent      = 0;      // routed_expert_hidden_size (0 = experts run at n_embd)
     uint32_t attn_res_block_size  = 0;      // 0 = no cross-layer attention residuals
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;   // 0 = no linear-beta transform on the up branch
@@ -173,11 +182,12 @@ struct llama_hparams {
     float    f_qk_clip         = 0.0f;
     float    f_relative_clip   = 0.0f;
 
-    // sparse attention indexer (qwen4exp QSA), indexer_head_size > 0 only for qwen4exp
+    // sparse attention indexer (qwen4exp QSA, glm5-next k-pool), indexer_head_size > 0 only for these
+    // the indexer keys are pooled indexer_kpool tokens at a time and whole pools are selected
     uint32_t indexer_n_head    = 0;
     uint32_t indexer_head_size = 0;
     uint32_t indexer_kpool     = 0; // k-pool size
-    bool     indexer_kpool_select_tail = true;
+    bool     indexer_kpool_select_tail = true; // also select the cells of the incomplete last pool
     // head-size slots per cached indexer row, the last one holds the pooled key
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
@@ -195,6 +205,9 @@ struct llama_hparams {
     uint32_t ple_conv_kernel     = 0;
     uint32_t ple_n_heads         = 0;   // (ngram_size - 1) * heads_per_ngram
     uint32_t ple_head_dim        = 0;
+    // hy_v4_flash Engram: one module per Engram layer, and the token that pads the n-gram history (an index into llama_model::engram_token_map)
+    uint32_t ple_n_modules       = 1;
+    uint32_t engram_pad_id       = 0;
     uint32_t ple_eos_token_id    = 0;
     // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
     uint32_t ple_image_token_id  = 0;
@@ -347,6 +360,9 @@ struct llama_hparams {
     uint32_t n_embd_s() const;
 
     uint32_t n_pos_per_embd() const;
+
+    // the file carries M-RoPE sections
+    bool use_mrope() const;
 
     bool has_kv(uint32_t il) const;
 

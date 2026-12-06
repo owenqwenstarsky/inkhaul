@@ -10,6 +10,7 @@
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
@@ -39,10 +40,14 @@
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
+        case LLM_ARCH_BAILINGMOE2:
+            return new llama_model_bailingmoe2(params);
         case LLM_ARCH_BAILINGMOE3:
             return new llama_model_bailingmoe3(params);
         case LLM_ARCH_CLIP:
             return new llama_model_clip(params);
+        case LLM_ARCH_GLM5_NEXT:
+            return new llama_model_glm5_next(params);
         case LLM_ARCH_INKLING2:
             return new llama_model_inkling2(params);
         case LLM_ARCH_INKLING2_LOOP:
@@ -53,6 +58,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_dflash(params);
         case LLM_ARCH_FLINT:
             return new llama_model_flint(params);
+        case LLM_ARCH_HY_V4_FLASH:
+            return new llama_model_hy_v4_flash(params);
         case LLM_ARCH_QWEN35:
             return new llama_model_qwen35(params);
         case LLM_ARCH_QWEN35MOE:
@@ -498,9 +505,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
 const char * llm_type_name(llm_type type) {
     switch (type) {
+        case LLM_TYPE_16B_A1B:    return "16B.A1B";
+        case LLM_TYPE_100B_A6B:   return "100B.A6B";
         case LLM_TYPE_7_9B_A1_3B: return "7.9B.A1.3B";
         case LLM_TYPE_124B_A5_1B: return "124B.A5.1B";
         case LLM_TYPE_78B_A3_5B:  return "78B.A3.5B";
+        case LLM_TYPE_320B_A18B:  return "320B.A18B";
         default:                  return "?B"; // the size is not detected for the Inkling models
     }
 }
@@ -873,8 +883,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn < hparams.n_layer_all);
-    // Qwen 3.5 and bailingmoe3 skip their MTP block, qwen4exp runs it in an MTP context, the other archs have none
-    if (hparams.n_layer_nextn > 0 && arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_BAILINGMOE3) {
+    // Qwen 3.5, bailingmoe2, bailingmoe3, glm5-next and hy_v4_flash skip their MTP block, qwen4exp runs it in an MTP context, the other archs have none
+    if (hparams.n_layer_nextn > 0 && arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP &&
+            arch != LLM_ARCH_BAILINGMOE2 && arch != LLM_ARCH_BAILINGMOE3 && arch != LLM_ARCH_GLM5_NEXT && arch != LLM_ARCH_HY_V4_FLASH) {
         throw std::runtime_error("NextN/MTP layers are not supported");
     }
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
@@ -914,6 +925,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     std::fill(hparams.is_recr_impl.begin(),  hparams.is_recr_impl.end(),  llm_arch_is_recurrent(ml.get_arch()) ? 1 : 0);
     std::iota(hparams.kv_source_impl.begin(), hparams.kv_source_impl.end(), 0);
     std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 0);
+    std::fill(hparams.ple_head_offsets.begin(),     hparams.ple_head_offsets.end(),     0);
+    std::fill(hparams.ple_head_vocab_sizes.begin(), hparams.ple_head_vocab_sizes.end(), 0);
+    hparams.is_ple_impl.reset();
 
     ml.get_key_or_arr(LLM_KV_FEED_FORWARD_LENGTH,  hparams.n_ff_arr,   hparams.n_layer_all, false);
     ml.get_key_or_arr(LLM_KV_ATTENTION_HEAD_COUNT, hparams.n_head_arr, hparams.n_layer_all, false);
@@ -1806,7 +1820,7 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: n_expert_used         = %u\n",     __func__, hparams.n_expert_used());
         LLAMA_LOG_INFO("%s: n_expert_groups       = %d\n",     __func__, hparams.n_expert_groups);
         LLAMA_LOG_INFO("%s: n_group_used          = %d\n",     __func__, hparams.n_group_used);
-        if (arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_FLINT) {
+        if (arch == LLM_ARCH_BAILINGMOE2 || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_GLM5_NEXT) {
             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
             LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp());
             LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n",     __func__, hparams.n_ff_shexp);
@@ -1815,6 +1829,14 @@ void llama_model::print_info() const {
             LLAMA_LOG_INFO("%s: expert_weights_norm   = %d\n",     __func__, hparams.expert_weights_norm);
             LLAMA_LOG_INFO("%s: expert_gating_func    = %s\n",     __func__, llama_expert_gating_func_name((llama_expert_gating_func_type) hparams.expert_gating_func));
             LLAMA_LOG_INFO("%s: n_layer_nextn         = %d\n",     __func__, hparams.n_layer_nextn);
+        }
+        if (arch == LLM_ARCH_GLM5_NEXT) {
+            LLAMA_LOG_INFO("%s: indexer_n_head        = %u\n",     __func__, hparams.indexer_n_head);
+            LLAMA_LOG_INFO("%s: indexer_head_size     = %u\n",     __func__, hparams.indexer_head_size);
+            LLAMA_LOG_INFO("%s: indexer_top_k         = %u\n",     __func__, hparams.indexer_top_k);
+            LLAMA_LOG_INFO("%s: indexer_kpool         = %u\n",     __func__, hparams.indexer_kpool);
+            LLAMA_LOG_INFO("%s: hc_mult               = %u\n",     __func__, hparams.dsv4_hc_mult);
+            LLAMA_LOG_INFO("%s: hc_sinkhorn_iters     = %u\n",     __func__, hparams.dsv4_hc_sinkhorn_iters);
         }
         LLAMA_LOG_INFO("%s: causal attn           = %d\n",     __func__, hparams.causal_attn);
         LLAMA_LOG_INFO("%s: pooling type          = %d\n",     __func__, hparams.pooling_type);
@@ -1890,6 +1912,24 @@ void llama_model::print_info() const {
         // general kv
         LLAMA_LOG_INFO("%s: general.name          = %s\n",    __func__, name.c_str());
 
+        if (arch == LLM_ARCH_HY_V4_FLASH) {
+            LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
+            LLAMA_LOG_INFO("%s: n_lora_q              = %d\n",     __func__, hparams.n_lora_q);
+            LLAMA_LOG_INFO("%s: n_lora_kv             = %d\n",     __func__, hparams.n_lora_kv);
+            LLAMA_LOG_INFO("%s: n_embd_head_k_mla     = %d\n",     __func__, hparams.n_embd_head_k_mla());
+            LLAMA_LOG_INFO("%s: n_embd_head_v_mla     = %d\n",     __func__, hparams.n_embd_head_v_mla());
+            LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp());
+            LLAMA_LOG_INFO("%s: n_expert_shared       = %d\n",     __func__, hparams.n_expert_shared);
+            LLAMA_LOG_INFO("%s: n_expert_latent       = %u\n",     __func__, hparams.n_expert_latent);
+            LLAMA_LOG_INFO("%s: expert_weights_scale  = %.1f\n",   __func__, hparams.expert_weights_scale);
+            LLAMA_LOG_INFO("%s: expert_weights_norm   = %d\n",     __func__, hparams.expert_weights_norm);
+            LLAMA_LOG_INFO("%s: expert_gating_func    = %s\n",     __func__, llama_expert_gating_func_name((llama_expert_gating_func_type) hparams.expert_gating_func));
+            LLAMA_LOG_INFO("%s: hc_mult               = %u\n",     __func__, hparams.dsv4_hc_mult);
+            LLAMA_LOG_INFO("%s: indexer               = %u heads x %u, kpool %u, top_k %u\n", __func__,
+                    hparams.indexer_n_head, hparams.indexer_head_size, hparams.indexer_kpool, hparams.indexer_top_k);
+            LLAMA_LOG_INFO("%s: engram modules        = %u\n",     __func__, hparams.ple_n_heads > 0 ? hparams.ple_n_modules : 0);
+            LLAMA_LOG_INFO("%s: n_layer_nextn         = %u (not run)\n", __func__, hparams.n_layer_nextn);
+        }
     }
 
     vocab.print_info();
@@ -2139,6 +2179,29 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_attn       */ [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); },
             /* filter_recr       */ [&](uint32_t il) { return il < hparams.n_layer() &&  hparams.is_recr(il); });
     }
+    // glm5-next: KDA layers keep recurrent state, the DSA layers a K-only MLA cache plus the indexer cache
+    if (arch == LLM_ARCH_GLM5_NEXT) {
+        return new llama_memory_hybrid_idx(
+            /* model             */ *this,
+            /* no_alloc          */ params.no_alloc,
+            /* attn_type_k       */ params.type_k,
+            /* attn_type_v       */ params.type_v,
+            /* attn_v_trans      */ !cparams.flash_attn,
+            /* attn_kv_size      */ cparams.n_ctx_seq,
+            /* attn_n_swa        */ hparams.n_swa,
+            /* attn_swa_type     */ hparams.swa_type,
+            /* recurrent_type_r  */ GGML_TYPE_F32,
+            /* recurrent_type_s  */ GGML_TYPE_F32,
+            /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+            /* n_seq_max         */ cparams.n_seq_max,
+            /* n_rs_seq          */ cparams.n_rs_seq,
+            /* rs_replay         */ cparams.rs_replay,
+            /* offload           */ cparams.offload_kqv,
+            /* unified           */ cparams.kv_unified,
+            /* filter_attn       */ [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); },
+            /* filter_recr       */ [&](uint32_t il) { return il < hparams.n_layer() &&  hparams.is_recr(il); },
+            /* filter_idx        */ [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il); });
+    }
     // Inkling 2: every layer has attention and short convolution state, some layers use a sliding window
     if (llm_arch_is_hybrid(arch)) {
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
@@ -2161,6 +2224,34 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ [](uint32_t) { return true; },
             /* filter_recr       */ [](uint32_t) { return true; });
+    }
+
+    // hy_v4_flash: a DSA cache for the sparse layers (MLA rows plus pooled indexer keys) and a window-sized SWA cache
+    // the MTP block is skipped, so it has no cache
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+
+        llama_kv_cache::layer_filter_cb filter_mla = nullptr;
+        if (hparams.n_layer_nextn > 0) {
+            filter_mla = [&](uint32_t il) { return il < hparams.n_layer(); };
+        }
+        llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+        return new llama_kv_cache_dsa_iswa(
+                *this,
+                params.no_alloc,
+                params.type_k,
+                params.type_v,
+                !cparams.flash_attn,
+                cparams.offload_kqv,
+                params.swa_full,
+                cparams.kv_unified,
+                cparams.n_ctx_seq,
+                cparams.n_seq_max,
+                cparams.n_ubatch,
+                filter_mla,
+                filter_lid,
+                nullptr);
     }
 
     // Kolibri: sliding-window and full-attention layers, Kolibri-1.1 layers can read the K/V of an earlier layer
@@ -2382,6 +2473,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_CLIP:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_GLM5_NEXT:
             return LLAMA_ROPE_TYPE_NONE;
 
         // M-RoPE with interleaved sections
@@ -2403,9 +2495,17 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_BAILINGMOE3:
             return LLAMA_ROPE_TYPE_NORM;
 
+        // Ling 2.0 ropes the first n_rot dims of each head with rotate_half
+        case LLM_ARCH_BAILINGMOE2:
+            return LLAMA_ROPE_TYPE_NEOX;
+
         case LLM_ARCH_FLINT:
         case LLM_ARCH_KOLIBRI1:
             return LLAMA_ROPE_TYPE_NEOX;
+
+        // keeps the interleaved rope rows and reorders them in the graph for M-RoPE (see src/models/hy-v4-flash.cpp)
+        case LLM_ARCH_HY_V4_FLASH:
+            return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
 
         case LLM_ARCH_UNKNOWN:
             GGML_ABORT("unknown architecture");

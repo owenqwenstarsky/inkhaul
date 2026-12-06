@@ -38,8 +38,9 @@ struct llama_cparams {
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
-    bool fused_dsv4_hc_pre;  // fused hyper-connection mixer and combine (qwen4exp)
-    bool fused_dsv4_hc_post;
+    bool fused_dsv4_hc_pre;  // hyper-connections (qwen4exp, glm5-next mHC): fused mixer and collapse of the streams
+    bool fused_dsv4_hc_comb; // fused Sinkhorn of the stream mix (glm5-next)
+    bool fused_dsv4_hc_post; // fused expansion back to the streams
     bool auto_fhc;
     bool fused_top_k_mask;   // fused top-k sparse attention mask
     bool auto_ftkm;
