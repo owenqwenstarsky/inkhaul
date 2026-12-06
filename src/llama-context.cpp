@@ -59,6 +59,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_comb_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_COMB,
+    /*.name             =*/ "fused HC comb",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_POST,
     /*.name             =*/ "fused HC post",
@@ -253,10 +259,11 @@ llama_context::llama_context(
 
     // only the hyper-connection and indexer models build these, skip the probes for the others
     cparams.fused_dsv4_hc_pre  = true;
+    cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = hparams.dsv4_hc_mult > 0;
     cparams.fused_top_k_mask   = true;
-    // the qwen4exp indexer only, the Kolibri indexer calls ggml_top_k_mask directly
+    // the qwen4exp and glm5-next indexers only, the Kolibri indexer calls ggml_top_k_mask directly
     cparams.auto_ftkm          = hparams.indexer_top_k > 0 && hparams.indexer_head_size > 0;
 
     // initialized later
@@ -631,8 +638,10 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.auto_fkvr = false;
     }
 
+    // each op falls back to plain ggml ops when its device lacks it
     if (cparams.auto_fhc) {
         resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
+        resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
         resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
         cparams.auto_fhc = false;
     }
@@ -4147,7 +4156,7 @@ llama_context * llama_init_from_model(
 
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
-    if (fp8_cache && (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_QWEN4EXP)) {
+    if (fp8_cache && (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_QWEN4EXP || model->arch == LLM_ARCH_GLM5_NEXT)) {
         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
         return nullptr;
     }

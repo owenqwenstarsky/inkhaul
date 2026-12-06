@@ -265,18 +265,34 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.indexer_cand_block_size);
         add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.indexer_cand_top_k_blocks);
     }
+    if (hparams.f_norm_eps > 0.0f) {
+        add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,           hparams.f_norm_eps);
+    }
     add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS,        hparams.is_recr_impl, true);
     if (hparams.indexer_head_size > 0) {
         add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,  hparams.indexer_n_head);
         add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,  hparams.indexer_head_size);
         add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,       hparams.indexer_top_k);
     }
+    const bool glm5_next = model->arch == LLM_ARCH_GLM5_NEXT;
+    if (glm5_next && hparams.indexer_kpool > 0) {
+        // k-pool indexer: the types cover the trunk layers only, the MTP layer always has a full indexer
+        add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,             std::vector<uint32_t>(
+                hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.begin() + hparams.n_layer()));
+        add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
+        add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail);
+    }
     if (hparams.dsv4_hc_mult > 0) {
-        // the loader requires one compress ratio per layer, including nextn layers
-        add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(
-                hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_all));
         add_kv(LLM_KV_HYPER_CONNECTION_COUNT,        hparams.dsv4_hc_mult);
-        add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,     hparams.hc_low_rank);
+        if (glm5_next) {
+            add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+            add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
+        } else {
+            // the loader requires one compress ratio per layer, including nextn layers
+            add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(
+                    hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_all));
+            add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,     hparams.hc_low_rank);
+        }
     }
     // the PLE group only means anything whole: write all of it or none
     if (hparams.ple_n_heads > 0) {

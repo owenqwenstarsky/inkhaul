@@ -62,6 +62,10 @@ struct llama_hparams {
     // indexer layers (1) choose the key pool, the other sparse layers (0) select from the pool of the preceding indexer
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
 
+    // mHC residual streams (glm5-next), dsv4_hc_mult is below
+    uint32_t dsv4_hc_sinkhorn_iters = 0;
+    float    dsv4_hc_eps            = 0.0f;
+
     // different head size for full_attention and SWA layers
     uint32_t n_embd_head_k_full; // dimension of keys (d_k). d_q is assumed to be the same, but there are n_head q heads, and only n_head_kv k-v heads
     uint32_t n_embd_head_v_full; // dimension of values (d_v) aka n_embd_head
@@ -104,6 +108,7 @@ struct llama_hparams {
     bool     expert_router_f32    = false;   // compute the router logits in F32
 
     float f_norm_rms_eps;
+    float f_norm_eps = 0.0f; // LayerNorm, only the glm5-next indexer keys use it
 
     float f_final_logit_softcapping  = 30.0f;
 
@@ -173,11 +178,12 @@ struct llama_hparams {
     float    f_qk_clip         = 0.0f;
     float    f_relative_clip   = 0.0f;
 
-    // sparse attention indexer (qwen4exp QSA), indexer_head_size > 0 only for qwen4exp
+    // sparse attention indexer (qwen4exp QSA, glm5-next k-pool), indexer_head_size > 0 only for these
+    // the indexer keys are pooled indexer_kpool tokens at a time and whole pools are selected
     uint32_t indexer_n_head    = 0;
     uint32_t indexer_head_size = 0;
     uint32_t indexer_kpool     = 0; // k-pool size
-    bool     indexer_kpool_select_tail = true;
+    bool     indexer_kpool_select_tail = true; // also select the cells of the incomplete last pool
     // head-size slots per cached indexer row, the last one holds the pooled key
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions

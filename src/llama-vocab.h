@@ -16,6 +16,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_QWEN35     = 3,
     LLAMA_VOCAB_PRE_TYPE_BAILINGMOE = 4,
     LLAMA_VOCAB_PRE_TYPE_FLINT      = 5,
+    LLAMA_VOCAB_PRE_TYPE_CHATGLM4   = 6,
 };
 
 struct LLM_KV;

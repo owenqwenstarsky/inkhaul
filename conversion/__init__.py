@@ -21,6 +21,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "DSparkDraftModel": "dspark",
     "DSparkSpeculator": "dspark",
     "FlintForCausalLM": "flint",
+    "Glm5NextForConditionalGeneration": "glm",
     "Inkling2ForCausalLM": "inkling2",
     "Inkling2ForConditionalGeneration": "inkling2",
     "Inkling2LoopForCausalLM": "inkling2",
