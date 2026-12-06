@@ -239,6 +239,12 @@ llama_context::llama_context(
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
+
+    // the Hy4 flash pools gather their members from a single KV stream
+    if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
+        LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
+        cparams.kv_unified = true;
+    }
     cparams.longhaul_cache_size = params.longhaul_cache_size;
     if (params.longhaul_cache_sizes != nullptr) {
         cparams.longhaul_cache_sizes.assign(params.longhaul_cache_sizes, params.longhaul_cache_sizes + model.n_devices());
@@ -250,7 +256,8 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // the DSA inputs build dense masks over the cells, the pools index them
+            cparams.auto_fkvr = cparams.kv_unified && model.arch != LLM_ARCH_HY_V4_FLASH;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -263,7 +270,7 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = hparams.dsv4_hc_mult > 0;
     cparams.fused_top_k_mask   = true;
-    // the qwen4exp and glm5-next indexers only, the Kolibri indexer calls ggml_top_k_mask directly
+    // the qwen4exp, glm5-next and hy_v4_flash indexers only, the Kolibri indexer calls ggml_top_k_mask directly
     cparams.auto_ftkm          = hparams.indexer_top_k > 0 && hparams.indexer_head_size > 0;
 
     // initialized later

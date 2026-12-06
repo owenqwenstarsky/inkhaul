@@ -1,7 +1,7 @@
-# llama.cpp (Inkling 2 Mini, Qwen 3.5 / 3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ling 2.0, Ling-3.2-air, Kolibri 1.1, Flint v1.1 and GLM-5.3-Flash + LongHaul fork)
+# llama.cpp (Inkling 2 Mini, Qwen 3.5 / 3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ling 2.0, Ling-3.2-air, Kolibri 1.1, Flint v1.1, GLM-5.3-Flash and Hy4-flash + LongHaul fork)
 
 > [!NOTE]
-> This is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) trimmed to run [Inkling 2 Mini](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF) (arch `inkling2_loop`), Qwen 3.5 / 3.6 (archs `qwen35` and `qwen35moe`, text and images), [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (arch `qwen4exp`, text and images), Ling 2.0 / Ring 2.0 such as [Ling-flash-2.0](https://huggingface.co/inclusionAI/Ling-flash-2.0) and [Sarvam-30B](https://huggingface.co/sarvamai/sarvam-30b) (arch `bailingmoe2`), [Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) (arch `bailingmoe3`, text only), [Kolibri 1.1](https://huggingface.co/Aleph-Alpha/Kolibri-1.1) (arch `kolibri1`, also Kolibri 1, text only), [Flint v1.1](https://huggingface.co/unsloth/flint-v1.1-GGUF) (arch `flint`, text only) and [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) (arch `glm5-next`, text only) with LongHaul on Apple Silicon Macs (Metal) and on NVIDIA GPUs (CUDA, Linux and Windows on x86_64).
+> This is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) trimmed to run [Inkling 2 Mini](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF) (arch `inkling2_loop`), Qwen 3.5 / 3.6 (archs `qwen35` and `qwen35moe`, text and images), [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (arch `qwen4exp`, text and images), Ling 2.0 / Ring 2.0 such as [Ling-flash-2.0](https://huggingface.co/inclusionAI/Ling-flash-2.0) and [Sarvam-30B](https://huggingface.co/sarvamai/sarvam-30b) (arch `bailingmoe2`), [Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) (arch `bailingmoe3`, text only), [Kolibri 1.1](https://huggingface.co/Aleph-Alpha/Kolibri-1.1) (arch `kolibri1`, also Kolibri 1, text only), [Flint v1.1](https://huggingface.co/unsloth/flint-v1.1-GGUF) (arch `flint`, text only), [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) (arch `glm5-next`, text only) and [Hy4-flash](https://huggingface.co/AtomicChat/Hy4-flash-GGUF) (arch `hy_v4_flash`, text and images) with LongHaul on Apple Silicon Macs (Metal) and on NVIDIA GPUs (CUDA, Linux and Windows on x86_64).
 > LongHaul keeps the MoE experts on disk and holds the recently used ones in a fixed-size GPU memory cache, so the model runs with less memory than the model file needs.
 > Set the cache size with `-lhc, --longhaul-cache` (default: `512M`). See [docs/longhaul.md](docs/longhaul.md) for how it works and how to size the cache.
 >
@@ -57,6 +57,9 @@ The binaries are in `build/bin`. Then:
 
 # GLM-5.3-Flash (320B, 288 experts per layer) with an 8 GiB expert cache and a 128K context
 ./build/bin/llama-cli -hf unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL -lhc 8G -c 131072
+
+# Hy4-flash (219B, 512 experts per layer, sparse attention, images) with a 2 GiB expert cache
+./build/bin/llama-server -hf AtomicChat/Hy4-flash-GGUF:IQ2_XXS -lhc 2G
 ```
 
 The Qwen MTP (multi-token prediction) block drafts tokens only for `qwen4exp` models (Qwen4-35B-A3B, Qwen3.8-Flash-Next), from a separate `mtp-*.gguf` file given with `-md` and `--spec-type draft-mtp`, see [MTP](docs/speculative.md#mtp-draft-mtp). `-hf` does not download that file. Main GGUF files with the block (also Qwen 3.5 / 3.6) load and skip it.
@@ -74,6 +77,8 @@ Qwen4-35B-A3B reads about 581 MiB (ggml-org Q4_K_M) to 1020 MiB (Q8_0) from disk
 Qwen3.5-122B-A10B reads about 2 GiB (lmstudio Q4_K_M) to 3.6 GiB (Q8_0) from disk per generated token when no expert is cached. With Q4_K_M the resident weights are about 3.7 GiB, and from 4 GiB the cache does not limit `n_ubatch` (5 at the default 512M). Its train context is 262144 tokens, the default when `-c` is not set: the KV cache needs 24 KiB per token (0.75 GiB at 32k, 6 GiB at 262144). See [docs/longhaul.md](docs/longhaul.md#sizing-for-qwen-35--36) for the cache sizes.
 
 GLM-5.3-Flash reads about 4.8 GiB per generated token at UD-Q4_K_XL (2.4 GiB at UD-IQ2_XXS) when no expert is cached, the most of the models here. Use at least `-lhc 8G` (`-lhc 4G` for UD-IQ2_XXS), and set `-c`: the default 1M context needs about 19 GiB for the cache. See [docs/longhaul.md](docs/longhaul.md#sizing-for-glm-53-flash) for the cache sizes and limits.
+
+Hy4-flash reads about 1.2 GiB per generated token when no expert is cached. Its Engram table (33 GiB) stays in the file and is read on demand through the OS page cache. For images, pass `-b` and `-ub` of at least the image tokens + 512. To turn thinking off, use `--reasoning-effort no_think`. See [docs/longhaul.md](docs/longhaul.md#sizing-for-hy4-flash) for the cache sizes.
 
 On Linux or Windows with an NVIDIA GPU, build with CUDA (needs the [CUDA toolkit](https://developer.nvidia.com/cuda-toolkit)) and run the same commands:
 

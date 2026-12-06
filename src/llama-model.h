@@ -227,6 +227,22 @@ struct llama_layer {
     struct ggml_tensor * nextn_hc_head_norm = nullptr; // the block's own final hyper-connection mixer
     struct ggml_tensor * nextn_hc_head_down = nullptr;
     struct ggml_tensor * nextn_hc_head_up   = nullptr;
+
+    // hy_v4_flash: latent routed experts
+    struct ggml_tensor * ffn_routed_down = nullptr; // n_embd -> n_expert_latent
+    struct ggml_tensor * ffn_routed_up   = nullptr; // n_expert_latent -> n_embd
+
+    // hy_v4_flash: pooled lightning indexer, the rest is shared with glm5-next
+    struct ggml_tensor * indexer_comp_norm   = nullptr;
+    struct ggml_tensor * indexer_kpool_value = nullptr;
+
+    // hy_v4_flash: Engram
+    struct ggml_tensor * engram_kv          = nullptr;
+    struct ggml_tensor * engram_gate        = nullptr; // q_weight*k_weight folded
+    struct ggml_tensor * engram_kv_b        = nullptr;
+    struct ggml_tensor * engram_lookup_norm = nullptr;
+    struct ggml_tensor * engram_pre_gamma   = nullptr;
+    struct ggml_tensor * engram_hc_scale    = nullptr;
 };
 
 struct llama_device {
@@ -316,6 +332,16 @@ struct llama_model {
     struct ggml_tensor * tok_embd   = nullptr;
     struct ggml_tensor * tok_norm   = nullptr;
 
+    // hy_v4_flash: hyper-connection head, Engram table
+    struct ggml_tensor * hc_head_fn         = nullptr;
+    struct ggml_tensor * hc_head_base       = nullptr;
+    struct ggml_tensor * hc_head_scale      = nullptr;
+
+    // hy_v4_flash Engram: token id -> id of its normalized form, hashed into the n-grams
+    std::vector<int32_t> engram_token_map;
+    // hy_v4_flash Engram: n_modules*ngram_size hash multipliers
+    std::vector<uint64_t> engram_multipliers;
+
     struct ggml_tensor * output_norm     = nullptr;
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output          = nullptr;
@@ -333,7 +359,7 @@ struct llama_model {
     struct ggml_tensor * hc_head_down = nullptr;
     struct ggml_tensor * hc_head_up   = nullptr;
 
-    // qwen4exp: PLE n-gram table, read lazily from the file
+    // qwen4exp and hy_v4_flash: PLE n-gram (Engram) table, read lazily from the file
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
