@@ -15,6 +15,7 @@ __all__ = [
 
 
 TEXT_MODEL_MAP: dict[str, str] = {
+    "BailingMoeV2ForCausalLM": "bailingmoe2",
     "BailingMoeV3ForCausalLM": "bailingmoe3",
     "BailingMoeV3VLForConditionalGeneration": "bailingmoe3",
     "DSparkDraftModel": "dspark",

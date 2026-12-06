@@ -186,6 +186,7 @@ class TensorNameMap:
 
         # Attention query-key-value
         MODEL_TENSOR.ATTN_QKV: (
+            "model.layers.{bid}.attention.query_key_value", # bailingmoe2
             "model.layers.{bid}.linear_attn.in_proj_qkv",  # qwen3.5
             "layers.{bid}.linear_attn.in_proj_qkv",        # qwen3.5 text
         ),

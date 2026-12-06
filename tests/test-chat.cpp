@@ -4068,6 +4068,126 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         }
     }
 
+    // Ling 2.0 (bailingmoe2): JSON tool calls in <tool_call> tags, handled by the autoparser
+    {
+        auto tst = peg_tester("models/templates/inclusionai-Ling-mini-2.0.jinja", detailed_debug);
+
+        tst.test("Hello, world!\nWhat's up?").expect(message_assist).run();
+
+        tst.test(
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+
+        tst.test(
+               "Hello, world!\nWhat's up?\n<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call_content)
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>\n"
+               "<tool_call>\n"
+               "{\"name\": \"special_function_with_opt\", \"arguments\": {\"arg1\": 1, \"arg2\": 2}}\n"
+               "</tool_call>")
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+    }
+
+    // Sarvam-30B (bailingmoe2): <think> block, then GLM-style <arg_key>/<arg_value> tool calls, handled by the autoparser
+    {
+        const char * path = "models/templates/sarvamai-sarvam-30b.jinja";
+        auto tst = peg_tester(path, detailed_debug);
+
+        for (const bool thinking : { true, false }) {
+            auto tmpls = read_templates(path);
+            common_chat_templates_inputs inputs;
+            inputs.messages        = { message_user };
+            inputs.enable_thinking = thinking;
+            auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            assert_equals(COMMON_CHAT_FORMAT_PEG_NATIVE, params.format);
+            assert_equals(true, params.supports_thinking);
+            assert_equals(std::string("<|start_of_turn|><|assistant|>\n"), params.generation_prompt);
+            // thinking off: the template ends the user turn with <|nothink|>
+            assert_equals(!thinking, params.prompt.str().find("<|nothink|><|end_of_turn|>") != std::string::npos);
+        }
+
+        tst.test("<think>I'm\nthinking</think>\nHello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("<think></think>\nHello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist)
+            .run();
+
+        tst.test(
+               "<think>I'm\nthinking</think>\n"
+               "<tool_call>special_function\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test(
+               "<think></think>\nHello, world!\nWhat's up?\n"
+               "<tool_call>special_function\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_content)
+            .run();
+
+        tst.test(
+               "<think></think>\n"
+               "<tool_call>special_function\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "</tool_call>\n"
+               "<tool_call>special_function_with_opt\n"
+               "<arg_key>arg1</arg_key>\n<arg_value>1</arg_value>\n"
+               "<arg_key>arg2</arg_key>\n<arg_value>2</arg_value>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        // a string argument is not JSON in the template
+        tst.test(
+               "<think></think>\n"
+               "<tool_call>get_time\n"
+               "<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .expect_tool_calls({ { "get_time", R"({"city": "Paris"})", "" } })
+            .run();
+    }
+
     // Ling 3.0 and Ling 3.2 (Bailing V3) dedicated parser
     for (const char * path : { "models/templates/inclusionai-ling-3.0-flash.jinja", "models/templates/inclusionai-Ling-3.2-air.jinja" }) {
         auto tst = peg_tester(path, detailed_debug);

@@ -1,6 +1,6 @@
 # LongHaul
 
-LongHaul runs Inkling 2, Qwen 3.5 / 3.6 MoE (`qwen35moe`), Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4exp`), Ling-3.2-air (`bailingmoe3`), Kolibri 1 / 1.1 (`kolibri1`) and Flint v1.1 (`flint`) MoE models on a Mac or an NVIDIA GPU with less memory than the model needs. The MoE experts stay in the GGUF file on disk. A fixed-size cache in GPU memory (unified memory on a Mac, VRAM with CUDA) keeps the experts that were used recently and often. Everything else (attention, router, norms, embeddings, output) is loaded as usual.
+LongHaul runs Inkling 2, Qwen 3.5 / 3.6 MoE (`qwen35moe`), Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4exp`), Ling 2.0 / Ring 2.0 and Sarvam-30B (`bailingmoe2`), Ling-3.2-air (`bailingmoe3`), Kolibri 1 / 1.1 (`kolibri1`) and Flint v1.1 (`flint`) MoE models on a Mac or an NVIDIA GPU with less memory than the model needs. The MoE experts stay in the GGUF file on disk. A fixed-size cache in GPU memory (unified memory on a Mac, VRAM with CUDA) keeps the experts that were used recently and often. Everything else (attention, router, norms, embeddings, output) is loaded as usual.
 
 LongHaul is always on for models with experts on disk. These options control it:
 
@@ -268,6 +268,40 @@ The Q4_K_M file gives `ffn_down_exps` Q6_K in 20 of its 40 layers and Q4_K in th
 
 The train context is 1M tokens (no YaRN), and it is the default when `-c` is not set. The KV cache of the 10 QSA layers needs 20 KiB per token in F16 (1.25 GiB at 64k, 20 GiB at 1M), plus the indexer cache, so set `-c`. The MTP block is only in the `mtp-*.gguf` files, for `--spec-type draft-mtp`. The draft has its own expert cache of `-lhc`, at most its 256 experts (816 MiB in Q8_0, 1.5 GiB in BF16), and a KV cache for one more QSA layer (about 2 KiB per token).
 
+## Sizing for Ling 2.0 / Ring 2.0
+
+Ling 2.0 and Ring 2.0 (arch `bailingmoe2`) have standard GQA attention (head dim 128, half of each head roped) and MoE layers with 256 experts, 8 used per token, plus a shared expert. Ring is the reasoning version of Ling, with the same architecture. The numbers below are computed from `config.json` with all experts at Q4_K (6.75 MiB per expert for Ling-flash-2.0), not measured:
+
+| Model | Layers (dense lead) | Experts on disk at Q4_K | One expert | Read per token without hits |
+|---|---|---|---|---|
+| Ling-mini-2.0, Ring-mini-2.0 | 20 (1) | 8.0 GiB | 1.7 MiB | 19 x 8 experts, about 257 MiB |
+| Ling-flash-2.0, Ring-flash-2.0 | 32 (1) | 52.3 GiB | 6.75 MiB | 31 x 8 experts, about 1.6 GiB |
+| Ling-1T, Ring-1T | 80 (4) | 513 GiB | 27 MiB | 76 x 8 experts, about 16 GiB |
+
+Ling-flash-2.0 is the main target. Its resident part (attention, shared experts, dense FFN, router, embeddings and output) is about 3B parameters, about 2 GiB at Q4_K_M. With all experts in one type:
+
+| Cache | Ling-flash-2.0: slots | max ubatch |
+|---|---|---|
+| 512M | 75 | 9 |
+| 1G | 151 | 18 |
+| 2G | 303 | any |
+| 4G | 606 | any |
+
+The ubatch is not limited once the cache holds the 256 experts of a layer. With 7936 experts in all the hit rate at these sizes is low, and a token without hits reads more than with Ling-3.2-air, so a cache of 4 GiB or more is a better start than the default 512M. Ling-mini-2.0 fits in memory on most machines, LongHaul gains little there. Ling-1T loads, but its resident part (about 20B parameters) and its reads per token make it impractical on a laptop. Community quants that give some layers other expert types make more groups, see [How it works](#how-it-works).
+
+The Ring 2.0 repos ship a short chat template without tool calls or a system prompt. Use the Ling 2.0 template with `--chat-template-file models/templates/inclusionai-Ling-mini-2.0.jinja`. No released Ling 2.0 config has an MTP layer. If a file has one, it is not loaded.
+
+## Sizing for Sarvam-30B
+
+Sarvam-30B also uses the arch `bailingmoe2`, with a head dim of 64, full rotary and no routing groups. It has 19 layers (1 dense lead) with 128 experts each, 6 used per token, plus a shared expert. The numbers below are from the tensor sizes of `sarvam-30b-Q4_K_M.gguf` (6 split files), not measured:
+
+- The experts on disk are 16.2 GiB, the resident part is about 2.0 GiB.
+- The file has two expert groups: 10 MoE layers have Q4_K experts (6.75 MiB per expert), 8 have a Q6_K down tensor (7.8 MiB per expert).
+- A token without hits reads 18 x 6 experts, about 0.76 GiB.
+- There are 2304 experts in all. The default 512M cache holds about 70 of them, so a cache of a few GiB is a better start.
+
+The file above uses a SentencePiece vocab (tokenizer model `llama`). Files from the upstream converter use the tokenizer model `gpt2` with the pre-tokenizer `sarvam-moe`. This fork does not load those yet, and its converter does not take `SarvamMoEForCausalLM`. The chat template in the file works without `--chat-template-file`.
+
 ## Sizing for Ling-3.2-air
 
 Ling-3.2-air (arch `bailingmoe3`) has 42 layers: layers 0-1 have a dense FFN, layers 2-41 have 512 experts each, 8 used per token, plus a shared expert. Its attention is hybrid: 35 KDA (linear attention) layers and 7 MLA layers. The file also has an MTP layer (block 42), which this fork does not load. Only text input is supported.
@@ -350,4 +384,4 @@ llama_moe_cache: RPC0: share target 60.0%, measured ...%, ... of 128 experts per
 
 ## Tests
 
-`LLAMA_LONGHAUL_RESIDENT=1` with a cache size of 0 keeps the experts in the mapped file without a RAM bound. It exists for tests that compare against the old behavior. `test-llama-archs` checks LongHaul against the same file with its experts in the mapped file, or against the model in memory, for caches from 2 slots to all experts. For `qwen35moe` it also checks files with separate gate and up experts, with two expert groups, and with an MTP block. For `bailingmoe3` it checks files with several expert layouts, split files and a file with an MTP layer. For `qwen4exp` it checks files with separate and merged gate and up experts, with two expert groups and with an MTP block, the n-gram table read on demand, a small indexer top-k so that the sparse attention runs on the ubatches that the cache limits, and a file with the Qwen4-35B-A3B ratios (16 n-gram heads, 8 of 16 experts used, two expert groups). For `qwen35moe` with the Qwen3.5-122B-A10B ratios (4 value heads per key head, 8 of 16 experts used) it checks the expert types of the lmstudio files (Q4_K gate and up with Q4_K and Q6_K down, two expert groups; Q8_0) and split files. For the `qwen4exp` MTP draft (`mtp-*.gguf`) it checks that the main file skips the block, that the MTP context gives the same outputs for any batch split and on the GPU with its expert cache as on the CPU, and that `draft-mtp` drafts the tokens the block makes from the final sequence, with greedy output equal to no drafts. For `kolibri1` it checks F32, Q8_0 and NVFP4 experts, two expert groups, a Q8_0 KV cache and a Kolibri 1 file, with a 400-token prompt and decode steps, so that the sparse attention selects keys from the pool of blocks. For `flint` it checks F32, Q8_0 and NVFP4 experts, two expert groups and a Q8_0 KV cache with a 400-token prompt (past the sliding window) and decode steps, and the same logits with `LLAMA_MOE_AMAX_SKIP=1`. With `GGML_METAL_DEVICES=2` (two emulated Metal devices) it also checks every LongHaul arch with its layers split over the two devices, and with the expert split at several shares, with the KV cache on either device, with cache sizes per device and with the rebalance moving experts at every graph. `test-expert-share` checks the expert ownership and the rebalance rule, and `test-arg-expert-split` checks how `-es`, `-kvd` and `-lhcd` are read. `test-llama-archs --rpc` (CTest label `rpc`) starts an RPC server on a thread of the test, on `127.0.0.1` only, and checks the experts read by the server and the experts sent from the client against the local GPU.
+`LLAMA_LONGHAUL_RESIDENT=1` with a cache size of 0 keeps the experts in the mapped file without a RAM bound. It exists for tests that compare against the old behavior. `test-llama-archs` checks LongHaul against the same file with its experts in the mapped file, or against the model in memory, for caches from 2 slots to all experts. For `qwen35moe` it also checks files with separate gate and up experts, with two expert groups, and with an MTP block. For `bailingmoe2` it checks files with separate and merged gate and up experts, with two expert groups, with Q8_0 experts, with an MTP layer and with 40 MoE layers, and files with the Sarvam-30B shape (head dim 64, full rotary, one routing group). For `bailingmoe3` it checks files with several expert layouts, split files and a file with an MTP layer. For `qwen4exp` it checks files with separate and merged gate and up experts, with two expert groups and with an MTP block, the n-gram table read on demand, a small indexer top-k so that the sparse attention runs on the ubatches that the cache limits, and a file with the Qwen4-35B-A3B ratios (16 n-gram heads, 8 of 16 experts used, two expert groups). For `qwen35moe` with the Qwen3.5-122B-A10B ratios (4 value heads per key head, 8 of 16 experts used) it checks the expert types of the lmstudio files (Q4_K gate and up with Q4_K and Q6_K down, two expert groups; Q8_0) and split files. For the `qwen4exp` MTP draft (`mtp-*.gguf`) it checks that the main file skips the block, that the MTP context gives the same outputs for any batch split and on the GPU with its expert cache as on the CPU, and that `draft-mtp` drafts the tokens the block makes from the final sequence, with greedy output equal to no drafts. For `kolibri1` it checks F32, Q8_0 and NVFP4 experts, two expert groups, a Q8_0 KV cache and a Kolibri 1 file, with a 400-token prompt and decode steps, so that the sparse attention selects keys from the pool of blocks. For `flint` it checks F32, Q8_0 and NVFP4 experts, two expert groups and a Q8_0 KV cache with a 400-token prompt (past the sliding window) and decode steps, and the same logits with `LLAMA_MOE_AMAX_SKIP=1`. With `GGML_METAL_DEVICES=2` (two emulated Metal devices) it also checks every LongHaul arch with its layers split over the two devices, and with the expert split at several shares, with the KV cache on either device, with cache sizes per device and with the rebalance moving experts at every graph. `test-expert-share` checks the expert ownership and the rebalance rule, and `test-arg-expert-split` checks how `-es`, `-kvd` and `-lhcd` are read. `test-llama-archs --rpc` (CTest label `rpc`) starts an RPC server on a thread of the test, on `127.0.0.1` only, and checks the experts read by the server and the experts sent from the client against the local GPU.

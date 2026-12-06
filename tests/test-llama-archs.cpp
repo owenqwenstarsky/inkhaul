@@ -286,6 +286,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+    } else if (arch == LLM_ARCH_BAILINGMOE2) {
+        n_layer = 3; // the dense lead layer, then MoE layers
     } else if (arch == LLM_ARCH_BAILINGMOE3) {
         n_embd  = 128;
         n_ff    = 192;
@@ -305,6 +307,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_kv = 2; // 4 routing heads in the first KV head
     } else if (arch == LLM_ARCH_FLINT) {
         n_head_kv = 2;
+    }
+    if (arch == LLM_ARCH_BAILINGMOE2) {
+        n_head_kv = 1; // GQA, as Ling 2.0
     }
     n_layer = std::max(n_layer, n_layer_min);
     n_ff    = std::max(n_ff, n_ff_min);
@@ -440,6 +445,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
     }
 
+    if (arch == LLM_ARCH_BAILINGMOE2) {
+        // partial rotary: Ling 2.0 ropes half of each head
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT, n_embd_head/2);
+    }
+
     if (arch == LLM_ARCH_BAILINGMOE3) {
         // the trunk alternates KDA (no KV head) and MLA (one latent KV head) layers, then one NextN (MTP) layer
         const uint32_t n_block = n_layer + 1;
@@ -547,8 +557,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_GROUP_SCALE,         1.0f);
         ms.add_kv(LLM_KV_EXPERTS_PER_GROUP,          uint32_t(1));
 
-        if (arch == LLM_ARCH_BAILINGMOE3) {
-            // group-limited routing, as Ling 3 (8 groups, 4 used)
+        if (arch == LLM_ARCH_BAILINGMOE2 || arch == LLM_ARCH_BAILINGMOE3) {
+            // group-limited routing, as Ling 2 and 3 (8 groups, 4 used)
             ms.add_kv(LLM_KV_EXPERT_COUNT,            uint32_t(8));
             ms.add_kv(LLM_KV_EXPERT_GROUP_COUNT,      uint32_t(4));
             ms.add_kv(LLM_KV_EXPERT_GROUP_USED_COUNT, uint32_t(2));
@@ -637,6 +647,23 @@ static void set_qwen35moe_real_ratios(gguf_context * gguf) {
 
 static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/) {
     return true;
+}
+
+// Sarvam-30B: the bailingmoe2 arch with a head of 64, full rotary and no expert groups
+static void set_sarvam_shape(gguf_context * ctx) {
+    const llm_arch arch = LLM_ARCH_BAILINGMOE2;
+    auto set_u32 = [&](enum llm_kv key, uint32_t value) {
+        gguf_set_val_u32(ctx, llama_arch_kv_name(arch, key).c_str(), value);
+    };
+    const uint32_t n_embd      = gguf_get_val_u32(ctx, gguf_find_key(ctx, llama_arch_kv_name(arch, LLM_KV_EMBEDDING_LENGTH).c_str()));
+    const uint32_t n_embd_head = 64;
+    set_u32(LLM_KV_ATTENTION_HEAD_COUNT,      n_embd/n_embd_head);
+    set_u32(LLM_KV_ATTENTION_HEAD_COUNT_KV,   1);
+    set_u32(LLM_KV_ATTENTION_KEY_LENGTH,      n_embd_head);
+    set_u32(LLM_KV_ATTENTION_VALUE_LENGTH,    n_embd_head);
+    set_u32(LLM_KV_ROPE_DIMENSION_COUNT,      n_embd_head);
+    set_u32(LLM_KV_EXPERT_GROUP_COUNT,        1);
+    set_u32(LLM_KV_EXPERT_GROUP_USED_COUNT,   1);
 }
 
 static std::string get_tmp_gguf_path() {
@@ -883,6 +910,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_BAILINGMOE2:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_FLINT:
@@ -1081,15 +1109,22 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             continue;
         }
 
-        for (bool moe : {false, true}) {
+        // sarvam: the MoE config with the Sarvam-30B shape
+        for (const auto [moe, sarvam] : { std::pair{false, false}, std::pair{true, false}, std::pair{true, true} }) {
             if (moe && !moe_implemented(arch)) {
                 continue;
             }
             if (!moe && moe_mandatory(arch)) {
                 continue;
             }
-            const std::string config_name = moe ? "MoE" : "Dense";
+            if (sarvam && arch != LLM_ARCH_BAILINGMOE2) {
+                continue;
+            }
+            const std::string config_name = sarvam ? "Sarvam" : moe ? "MoE" : "Dense";
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            if (sarvam) {
+                set_sarvam_shape(gguf_ctx.get());
+            }
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 // the KDA safe gate defaults to true
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
@@ -1666,6 +1701,8 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
         uint32_t                      indexer_top_k = 0;
         uint32_t                      n_expert_used = 2;
         bool                          real_ratios   = false;
+        uint32_t                      n_layer_min   = 0;
+        bool                          sarvam        = false;
     };
     std::vector<arch_variants> archs;
     for (const llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
@@ -1682,6 +1719,13 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
     archs.push_back({ LLM_ARCH_QWEN4EXP,  GGML_TYPE_COUNT, { split, split_down }, 0, 8, true });
     // Qwen3.5-122B-A10B: 4 GDN value heads per key head, 8 experts used, K-quant experts in split files
     archs.push_back({ LLM_ARCH_QWEN35MOE, GGML_TYPE_COUNT, { q4_k_m, q8_0 }, 0, 8, true });
+    // the Ling 2.0 files have separate gate and up experts
+    archs.push_back({ LLM_ARCH_BAILINGMOE2, GGML_TYPE_COUNT, { split, base, split_down, mtp } });
+    archs.push_back({ LLM_ARCH_BAILINGMOE2, GGML_TYPE_Q8_0,  { base } });
+    // 40 cached MoE layers, for the graph size with the cache lookups
+    archs.push_back({ LLM_ARCH_BAILINGMOE2, GGML_TYPE_COUNT, { split }, 0, 2, false, 41 });
+    // the Sarvam-30B files have separate gate and up experts, and a down of another type
+    archs.push_back({ LLM_ARCH_BAILINGMOE2, GGML_TYPE_COUNT, { split, split_down }, 0, 2, false, 0, true });
 
     bool all_ok = true;
     for (const arch_variants & av : archs) {
@@ -1693,7 +1737,9 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
         }
         const std::string name = std::string(llama_arch_name(arch)) + (type_exps == GGML_TYPE_COUNT ? "" : std::string(" ") + ggml_type_name(type_exps)) +
             (av.indexer_top_k == 0 ? "" : ", top-k " + std::to_string(av.indexer_top_k)) +
-            (av.real_ratios ? ", real ratios, " + std::to_string(n_expert_used) + " used" : "");
+            (av.real_ratios ? ", real ratios, " + std::to_string(n_expert_used) + " used" : "") +
+            (av.n_layer_min == 0 ? "" : ", " + std::to_string(av.n_layer_min) + " layers") +
+            (av.sarvam ? ", Sarvam" : "");
         if (gpu == nullptr) {
             LOG("LongHaul %s: SKIP (no GPU)\n", name.c_str());
             continue;
@@ -1701,6 +1747,9 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
         // more experts than used per token, so that the small caches evict
         auto get_gguf_ctx_longhaul = [&](uint32_t n_layer_min) {
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, n_layer_min);
+            if (av.sarvam) {
+                set_sarvam_shape(gguf_ctx.get());
+            }
             gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(), n_expert);
             gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(), n_expert_used);
             if (av.indexer_top_k != 0) {
@@ -1727,7 +1776,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             }
             return gguf_ctx;
         };
-        gguf_context_ptr gguf_ctx = get_gguf_ctx_longhaul(0);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx_longhaul(av.n_layer_min);
         const uint32_t n_layer = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT).c_str()));
 
         // the in-memory model, the files without an F16 tensor must match it
@@ -1743,7 +1792,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             // the tensors of the trunk are drawn by name, so they are the same as the ones of the in-memory model
             const std::string path_saved = get_tmp_gguf_path();
             {
-                gguf_context_ptr gguf_save = v.mtp ? get_gguf_ctx_longhaul(n_layer + 1) : get_gguf_ctx_longhaul(0);
+                gguf_context_ptr gguf_save = v.mtp ? get_gguf_ctx_longhaul(n_layer + 1) : get_gguf_ctx_longhaul(av.n_layer_min);
                 if (v.mtp) {
                     // the trunk as the full attention interval of 2 gives it, then the MTP block
                     std::vector<uint32_t> recr(n_layer + 1, 0);
@@ -3664,7 +3713,7 @@ static int test_kv_remote_rpc(const std::string & arch_filter, const size_t seed
     };
     std::vector<kvr_file> files;
     const std::pair<llm_arch, bool> archs[] = {
-        { LLM_ARCH_INKLING2, true }, { LLM_ARCH_INKLING2_LOOP, true }, { LLM_ARCH_QWEN35, false }, { LLM_ARCH_QWEN35MOE, true }, { LLM_ARCH_BAILINGMOE3, true },
+        { LLM_ARCH_INKLING2, true }, { LLM_ARCH_INKLING2_LOOP, true }, { LLM_ARCH_QWEN35, false }, { LLM_ARCH_QWEN35MOE, true }, { LLM_ARCH_BAILINGMOE2, true }, { LLM_ARCH_BAILINGMOE3, true },
     };
     for (const auto & am : archs) {
         if (!arch_matches(arch_filter, am.first)) {
@@ -4543,16 +4592,29 @@ static int test_tensor_layer_inp(const std::string & arch_filter, const size_t s
     return all_ok ? 0 : 1;
 }
 
+// Ling 2 ropes half of each head with rotate_half (NEOX)
 // Ling 3 rotates adjacent pairs: a bailingmoe3 model ropes with NORM (one position per token) even with the mrope sections of the VL files
 static int test_rope_type(const std::string & arch_filter, const size_t seed, const float stdev) {
-    if (!arch_matches(arch_filter, LLM_ARCH_BAILINGMOE3)) {
-        return 0;
+    struct rope_case {
+        llm_arch        arch;
+        llama_rope_type type;
+    };
+    const rope_case cases[] = {
+        { LLM_ARCH_BAILINGMOE2, LLAMA_ROPE_TYPE_NEOX },
+        { LLM_ARCH_BAILINGMOE3, LLAMA_ROPE_TYPE_NORM },
+    };
+    bool all_ok = true;
+    for (const rope_case & rc : cases) {
+        if (!arch_matches(arch_filter, rc.arch)) {
+            continue;
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(rc.arch, true);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        const bool ok = llama_model_rope_type(model.get()) == rc.type;
+        LOG("Rope type %s: %s\n", llama_arch_name(rc.arch), ok ? "OK" : "FAIL");
+        all_ok = all_ok && ok;
     }
-    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_BAILINGMOE3, true);
-    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
-    const bool ok = llama_model_rope_type(model.get()) == LLAMA_ROPE_TYPE_NORM;
-    LOG("Rope type bailingmoe3: %s\n", ok ? "OK" : "FAIL");
-    return ok ? 0 : 1;
+    return all_ok ? 0 : 1;
 }
 
 struct kv_shift_move {

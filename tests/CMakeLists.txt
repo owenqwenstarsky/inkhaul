@@ -143,6 +143,9 @@ llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35          LABEL behavior
 # writes its own tiny vocab, so it needs no vocab file
 llama_build_and_test(test-vocab-qwen4.cpp  LABEL behavior  LINK llama)
 
+# SentencePiece with a tiny vocab built in memory
+llama_build_and_test(test-tokenizer-spm.cpp  LABEL behavior  LINK llama)
+
 if (LLAMA_LLGUIDANCE)
     # takes a vocab-only GGUF as its argument
     llama_build(test-grammar-llguidance.cpp)
@@ -277,6 +280,12 @@ llama_test_cmd(python3
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_qwen35.py -v
+)
+llama_test_cmd(python3
+    NAME test-conversion-bailingmoe2
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_conversion_bailingmoe2.py -v
 )
 llama_test_cmd(python3
     NAME test-kv-cache-scales

@@ -22,6 +22,8 @@ struct llama_model;
 // available models
 enum llm_type {
     LLM_TYPE_UNKNOWN,
+    LLM_TYPE_16B_A1B,    // Ling-mini-2.0
+    LLM_TYPE_100B_A6B,   // Ling-flash-2.0
     LLM_TYPE_7_9B_A1_3B,
     LLM_TYPE_124B_A5_1B,
     LLM_TYPE_78B_A3_5B,  // Kolibri1
