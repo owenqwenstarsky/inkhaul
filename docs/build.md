@@ -15,6 +15,7 @@ cd llama.cpp
 
 The following sections describe how to build with the available backends and options.
 
+* [Release packages](#release-packages)
 * [CPU Build](#cpu-build)
 * [BLAS Build](#blas-build)
 * [Metal Build](#metal-build)
@@ -22,6 +23,30 @@ The following sections describe how to build with the available backends and opt
 * [CUDA](#cuda)
 * [Arm® KleidiAI™](#arm-kleidiai)
 * [Notes about GPU-accelerated backends](#notes-about-gpu-accelerated-backends)
+
+## Release packages
+
+`scripts/build-release.sh` (Linux, macOS) and `scripts/build-release.ps1` (Windows) build `llama-cli` and `llama-server` for other machines and pack them with their shared libraries in one archive. Run the script on the OS you build for, there is no cross-compilation.
+
+```bash
+./scripts/build-release.sh                    # macOS arm64: Metal, Linux x86_64: CUDA
+./scripts/build-release.sh --cpu              # Linux x86_64 without CUDA
+./scripts/build-release.sh -- -DCMAKE_CUDA_ARCHITECTURES=89-real
+```
+
+```powershell
+.\scripts\build-release.ps1                   # Windows x64: CUDA
+.\scripts\build-release.ps1 -Cpu
+.\scripts\build-release.ps1 -CMakeArgs "-DCMAKE_CUDA_ARCHITECTURES=89-real"
+```
+
+The archive is written to `build-release-<backend>/llama-<commit>-bin-<os>-<backend>-<arch>.tar.gz` (`.zip` on Windows).
+
+- The builds use `GGML_NATIVE=OFF`. On Linux and Windows they also use `GGML_BACKEND_DL=ON` and `GGML_CPU_ALL_VARIANTS=ON`, so the best CPU backend is picked at runtime. On macOS the minimum version is 13.3.
+- CUDA builds copy the CUDA runtime (`cudart`, `cublas`, `cublasLt`) into the archive, so the target machine needs only the NVIDIA driver. The default CUDA architectures are listed in `ggml/src/ggml-cuda/CMakeLists.txt`.
+- HTTPS uses BoringSSL, which is fetched at configure time.
+- The Linux binaries need a glibc as new as the one on the build machine, and `libgomp`. The Windows binaries need the Visual C++ Redistributable.
+- LongHaul needs a GPU, so it does not work in a `--cpu` / `-Cpu` build.
 
 ## CPU Build
 
