@@ -14570,7 +14570,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 8, 2, 3, false, 8, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  1, 2, 2, false, 3, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep));
+        // Qwen3.5-122B-A10B: 16 key heads, 64 value heads
+        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 5, 1, 4, false, 5, keep));
     }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1, 1, 4));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 5, 1, 4));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 257, 1, 4, false, 5, false));
     // Prefill sized to exercise chunked kernels that support replay.
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
