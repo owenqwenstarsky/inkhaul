@@ -6601,6 +6601,16 @@ static int test_kv_types(const std::string & arch_filter, const size_t seed, con
                         const double nmse_mix = nmse(logits_mix, get_logits_steps(model.get(), lctx_tbq.get(), tokens, n_prompt));
                         report(prefix + ", tbq3_0 with 128/96-wide heads", has_full && has_swa && nmse_mix <= 1.5e-1,
                                 nmse_str(nmse_mix) + (has_full && has_swa ? ", n_rot=128/32" : ", missing n_rot"));
+
+                        // non-TBQ quant types must keep master's % 64 rule (n_rot=0 on 96-wide SWA heads)
+                        llama_context_ptr lctx_q8;
+                        const std::string log_q8 = capture_log([&]() {
+                            lctx_q8 = get_ctx_kv(model.get(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, DEF, DEF);
+                        });
+                        const bool q8_full = log_q8.find("n_rot_k = 128, n_embd_head_k_all = 128") != std::string::npos;
+                        const bool q8_swa  = log_q8.find("n_rot_k = 0, n_embd_head_k_all = 96")    != std::string::npos;
+                        report(prefix + ", q8_0 with 128/96-wide heads keeps % 64 rule", lctx_q8 && q8_full && q8_swa,
+                                q8_full && q8_swa ? "n_rot=128/0" : "unexpected n_rot");
                     } catch (const std::exception & err) {
                         report(prefix + ", 128/96-wide heads", false, err.what());
                     }
@@ -6855,6 +6865,39 @@ static int test_kv_types(const std::string & arch_filter, const size_t seed, con
                             }
                             report(prefix + ", MLA kv_lora_rank=48 tbq3_0 refused", ok, detail);
                         }
+                    }
+
+                    if (arch == LLM_ARCH_GLM5_NEXT) {
+                        // K-shift must leave the raw pooled indexer cache untouched while shifting MLA k_pe
+                        bool ok = true;
+                        std::string detail;
+                        try {
+                            const uint32_t  n_prefix = 40;
+                            const uint32_t  n_probe  = 8;
+                            const llama_pos d        = 64;
+                            const std::vector<llama_token> ktokens = get_tokens(n_prefix + n_probe, 128, seed);
+                            const std::vector<llama_token> prefix_tok(ktokens.begin(), ktokens.begin() + n_prefix);
+                            const std::vector<llama_token> probe_tok (ktokens.begin() + n_prefix, ktokens.end());
+                            const std::vector<std::vector<kv_shift_move>> steps_shift = { { { d, d + (llama_pos) n_prefix, -d } } };
+
+                            kq_capture cap;
+                            llama_context_ptr lctx = get_ctx_kv(model.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF, LLAMA_FLASH_ATTN_TYPE_AUTO, &cap);
+                            if (!lctx) {
+                                throw std::runtime_error("failed to create llama context");
+                            }
+                            const std::vector<float> logits_a = get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, 0, {}, n_prefix);
+                            const auto idx_a = filter_idx_scores(cap);
+                            const std::vector<float> logits_b = get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, d, steps_shift, n_prefix);
+                            const auto idx_b = filter_idx_scores(cap);
+                            const double nmse_val = nmse(logits_a, logits_b);
+                            const kq_diff idx_diff = compare_kq(idx_a, idx_b, 1e-4);
+                            detail = nmse_str(nmse_val) + ", idx " + nmse_str(idx_diff.worst);
+                            ok = nmse_val <= 1e-2 && idx_diff.worst <= 1e-4;
+                        } catch (const std::exception & err) {
+                            ok = false;
+                            detail = err.what();
+                        }
+                        report(prefix + ", tbq3_0 indexer K-shift", ok, detail);
                     }
 
                     // 96-wide indexer now uses 32-wide rotated TBQ; 80-wide indexer (not % 32) falls back to q8_0

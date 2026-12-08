@@ -201,15 +201,23 @@ kernel void kernel_flash_attn_ext_tensor(
                     FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
                         const int col = ic + ii*NW + tiisg;
                         float mv = (float) pm[jj][col];
-                        if (FC_flash_attn_ext_tensor_has_ibias) {
-                            mv += pb[jj][pi[jj][col]];
+                        if (FC_flash_attn_ext_tensor_has_ibias && col < args.ne30 && mv != -INFINITY) {
+                            const int bi = pi[jj][col];
+                            if (bi >= 0 && bi < args.n_bins) {
+                                mv += pb[jj][bi];
+                            }
                         }
                         s[ii] += slope*mv;
                     }
                 } else if (FC_flash_attn_ext_tensor_has_ibias) {
                     FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
                         const int col = ic + ii*NW + tiisg;
-                        s[ii] += slope*pb[jj][pi[jj][col]];
+                        if (col < args.ne30) {
+                            const int bi = pi[jj][col];
+                            if (bi >= 0 && bi < args.n_bins) {
+                                s[ii] += slope*pb[jj][bi];
+                            }
+                        }
                     }
                 }
             }

@@ -443,11 +443,17 @@ void kernel_flash_attn_ext_impl(
                     float2 m2 = blk_cur != 2 ? float2(sm2[j*SH + tiisg]) : float2(0.0f);
                     if (FC_flash_attn_ext_has_ibias && (int) (iq1 + j) < args.ne01) {
                         const int col0 = ic0*C + 2*tiisg;
-                        if (col0 < args.ne30) {
-                            m2[0] += pb[jj][pi[jj][col0]];
+                        if (col0 < args.ne30 && m2[0] != -INFINITY) {
+                            const int bi = pi[jj][col0];
+                            if (bi >= 0 && bi < args.n_bins) {
+                                m2[0] += pb[jj][bi];
+                            }
                         }
-                        if (col0 + 1 < args.ne30) {
-                            m2[1] += pb[jj][pi[jj][col0 + 1]];
+                        if (col0 + 1 < args.ne30 && m2[1] != -INFINITY) {
+                            const int bi = pi[jj][col0 + 1];
+                            if (bi >= 0 && bi < args.n_bins) {
+                                m2[1] += pb[jj][bi];
+                            }
                         }
                     }
                     if (FC_flash_attn_ext_has_bias) {

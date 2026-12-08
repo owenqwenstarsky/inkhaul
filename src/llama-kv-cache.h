@@ -157,6 +157,12 @@ public:
     // llama_kv_cache specific API
     //
 
+    // resolve TBQ indexer K cache type, falling back to q8_0/f16 when rotation is unavailable
+    static ggml_type resolve_indexer_type_k(
+            const llama_hparams & hparams_idx,
+            ggml_type type_k,
+            const layer_filter_cb & filter);
+
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
@@ -292,6 +298,8 @@ private:
 
         uint32_t n_rot_k = 0;
         uint32_t n_rot_v = 0;
+
+        bool shared = false;
     };
 
     bool v_trans = true;  // the value tensor is transposed

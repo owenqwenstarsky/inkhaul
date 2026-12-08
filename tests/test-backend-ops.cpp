@@ -10120,8 +10120,15 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
             } else if (strcmp(t->name, "indices") == 0) {
                 std::vector<int32_t> idx(ggml_nelements(t));
                 std::uniform_int_distribution<int32_t> dis(0, n_bins - 1);
-                for (auto & i : idx) {
-                    i = dis(gen);
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t j = 0; j < nb; ++j) {
+                        for (int64_t i = 0; i < kv; ++i) {
+                            const bool pad  = kv_rows && rows[s*kv + i] < 0;
+                            const bool drop = (i + 3*j + 5*s) % 11 == 0;
+                            // put out-of-range indices on masked cells so backends must skip them
+                            idx[(s*nb + j)*kv + i] = pad || drop ? ((i & 1) ? -1 : (int32_t) n_bins + 7) : dis(gen);
+                        }
+                    }
                 }
                 ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "table") == 0) {

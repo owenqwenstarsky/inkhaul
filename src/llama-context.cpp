@@ -4196,10 +4196,17 @@ llama_context * llama_init_from_model(
     }
 
     // the sliding-window cache types default to type_k/type_v; models without sliding-window layers ignore them
-    if (params.type_k_swa == GGML_TYPE_COUNT || !model->hparams.is_swa_any()) {
+    const bool has_split_swa = model->hparams.is_swa_any() &&
+        model->arch != LLM_ARCH_QWEN4EXP &&
+        model->arch != LLM_ARCH_QWEN35 &&
+        model->arch != LLM_ARCH_QWEN35MOE &&
+        model->arch != LLM_ARCH_BAILINGMOE3 &&
+        model->arch != LLM_ARCH_GLM5_NEXT;
+
+    if (params.type_k_swa == GGML_TYPE_COUNT || !has_split_swa) {
         params.type_k_swa = params.type_k;
     }
-    if (params.type_v_swa == GGML_TYPE_COUNT || !model->hparams.is_swa_any()) {
+    if (params.type_v_swa == GGML_TYPE_COUNT || !has_split_swa) {
         params.type_v_swa = params.type_v;
     }
 

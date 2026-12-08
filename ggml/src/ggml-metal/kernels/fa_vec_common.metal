@@ -445,9 +445,12 @@ kernel void kernel_flash_attn_ext_vec(
 
                     if (FC_flash_attn_ext_vec_has_ibias) {
                         const int col = ic0*C + tiisg;
-                        if ((int) (iq1*Q + qq) < args.ne01 && col < args.ne30) {
-                            const float b = pb[qq][pi[qq][col]];
-                            s += FC_flash_attn_ext_vec_has_bias ? b*slope : b;
+                        if ((int) (iq1*Q + qq) < args.ne01 && col < args.ne30 && s != -INFINITY) {
+                            const int bi = pi[qq][col];
+                            if (bi >= 0 && bi < args.n_bins) {
+                                const float b = pb[qq][bi];
+                                s += FC_flash_attn_ext_vec_has_bias ? b*slope : b;
+                            }
                         }
                     }
 

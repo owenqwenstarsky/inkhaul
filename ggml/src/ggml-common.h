@@ -166,9 +166,6 @@ typedef sycl::half2 ggml_half2;
 #define QI4_XS (QK_K / (4*QR4_XS))
 #define QR4_XS 2
 
-#define QI_TBQ (QK_TBQ / 4)
-#define QR_TBQ 1
-
 #define QI3_S (QK_K / (4*QR3_S))
 #define QR3_S 4
 

@@ -66,6 +66,7 @@ static uint32_t llama_kv_layer_n_rot(
         const llama_hparams & hparams,
         ggml_type type,
         uint32_t  n_embd_head,
+        int32_t   n_embd_head_all,
         bool      is_k,
         bool      is_mla,
         bool      is_indexer,
@@ -98,6 +99,21 @@ static uint32_t llama_kv_layer_n_rot(
         return (n_embd_head % 32 == 0 && hparams.n_lora_kv % 32 == 0) ? 32 : 0;
     }
 
+    if (!llama_kv_type_is_tbq(type)) {
+        // keep non-TBQ quant types bit-identical to uniform % 64 rotation
+        if (n_embd_head_all <= 0 || n_embd_head % 64 != 0) {
+            return 0;
+        }
+        if (is_k) {
+            uint32_t n_rot = 64;
+            while (n_embd_head % (2*n_rot) == 0) {
+                n_rot *= 2;
+            }
+            return n_rot;
+        }
+        return 64;
+    }
+
     if (n_embd_head % 32 != 0) {
         return 0;
     }
@@ -113,6 +129,29 @@ static uint32_t llama_kv_layer_n_rot(
 
     // smaller rotation matrices benefit V; use 64 when divisible by 64, else 32
     return n_embd_head % 64 == 0 ? 64 : 32;
+}
+
+ggml_type llama_kv_cache::resolve_indexer_type_k(
+        const llama_hparams & hparams_idx,
+        ggml_type type_k,
+        const layer_filter_cb & filter) {
+    if (!llama_kv_type_is_tbq(type_k)) {
+        return type_k;
+    }
+
+    for (uint32_t il = 0; il < hparams_idx.n_layer_all; ++il) {
+        if (!hparams_idx.has_kv(il) || (filter && !filter(il))) {
+            continue;
+        }
+        if (llama_kv_layer_n_rot(hparams_idx, type_k, hparams_idx.n_embd_head_k(il), 0, true, true, true, false) == 0) {
+            const ggml_type fallback = hparams_idx.n_embd_head_k_full % ggml_blck_size(GGML_TYPE_Q8_0) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            LLAMA_LOG_WARN("%s: indexer key cache cannot use %s (kpool=%u, indexer_head_size=%u), using %s instead\n",
+                    __func__, ggml_type_name(type_k), hparams_idx.indexer_kpool, hparams_idx.indexer_head_size, ggml_type_name(fallback));
+            return fallback;
+        }
+    }
+
+    return type_k;
 }
 
 // fixed +-1 signs for the TBQ rotation of size n (splitmix64, seeded from n only)
@@ -261,6 +300,7 @@ llama_kv_cache::llama_kv_cache(
 
                 layers.push_back(layer_share);
                 layers.back().il = il;
+                layers.back().shared = true;
 
                 continue;
             }
@@ -374,43 +414,48 @@ llama_kv_cache::llama_kv_cache(
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     bool has_rot_k     = false;
     bool has_rot_v     = false;
+    bool has_local     = false;
     bool missing_tbq_k = false;
     bool missing_tbq_v = false;
 
-    if (other) {
+    for (const auto & layer : layers) {
+        if (!layer.shared) {
+            has_local = true;
+            break;
+        }
+    }
+
+    if (other && !has_local) {
         n_embd_head_k_all = other->n_embd_head_k_all;
         n_embd_head_v_all = other->n_embd_head_v_all;
-
-        n_rot_k = other->n_rot_k;
-        n_rot_v = other->n_rot_v;
     } else if (attn_rot_disable) {
         LLAMA_LOG_INFO("%s: attention rotation force disabled (%s)\n", __func__,
                 model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
     }
 
     for (auto & layer : layers) {
-        if (!other) {
-            layer.n_rot_k = layer.k ? llama_kv_layer_n_rot(hparams, type_k, hparams.n_embd_head_k(layer.il), true,  is_mla, is_indexer, attn_rot_disable) : 0;
-            layer.n_rot_v = layer.v ? llama_kv_layer_n_rot(hparams, type_v, hparams.n_embd_head_v(layer.il), false, is_mla, is_indexer, attn_rot_disable) : 0;
+        if (!layer.shared) {
+            layer.n_rot_k = layer.k ? llama_kv_layer_n_rot(hparams, type_k, hparams.n_embd_head_k(layer.il), n_embd_head_k_all, true,  is_mla, is_indexer, attn_rot_disable) : 0;
+            layer.n_rot_v = layer.v ? llama_kv_layer_n_rot(hparams, type_v, hparams.n_embd_head_v(layer.il), n_embd_head_v_all, false, is_mla, is_indexer, attn_rot_disable) : 0;
         }
 
         if (layer.k) {
             if (layer.n_rot_k > 0) {
                 has_rot_k = true;
-            } else if (llama_kv_type_is_tbq(type_k)) {
+            } else if (!layer.shared && llama_kv_type_is_tbq(type_k)) {
                 missing_tbq_k = true;
             }
         }
         if (layer.v) {
             if (layer.n_rot_v > 0) {
                 has_rot_v = true;
-            } else if (llama_kv_type_is_tbq(type_v)) {
+            } else if (!layer.shared && llama_kv_type_is_tbq(type_v)) {
                 missing_tbq_v = true;
             }
         }
     }
 
-    if (!other) {
+    {
         auto summarize_rot = [&](bool is_k) -> uint32_t {
             bool     first = true;
             uint32_t val   = 0;
@@ -466,9 +511,12 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: n_rot_v = %u, n_embd_head_v_all = %d\n", __func__, n_rot_v, n_embd_head_v_all);
     }
 
-    // pre-compute the Hadamard matrices needed by the active layers and keep them in host memory
+    // pre-compute the Hadamard matrices needed by the active local layers and keep them in host memory
     if (has_rot_k || has_rot_v) {
         for (const auto & layer : layers) {
+            if (layer.shared) {
+                continue;
+            }
             for (const uint32_t n : { layer.n_rot_k, layer.n_rot_v }) {
                 if (n == 0 || attn_rot_hadamard.count(n)) {
                     continue;
@@ -505,6 +553,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
     for (auto & layer : layers) {
+        if (layer.shared) {
+            continue;
+        }
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? layer.n_rot_k : layer.n_rot_v;
             auto * cache = is_k ? layer.k : layer.v;
@@ -544,6 +595,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 
     if (!attn_rot_bufs.no_alloc) {
         for (const auto & layer : layers) {
+            if (layer.shared) {
+                continue;
+            }
             for (const auto & rot : { layer.k_rot, layer.v_rot }) {
                 if (rot.mat) {
                     ggml_backend_tensor_set(rot.mat, attn_rot_hadamard.at(rot.mat->ne[0]).data(), 0, ggml_nbytes(rot.mat));

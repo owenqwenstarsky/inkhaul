@@ -5200,7 +5200,7 @@ void quantize_row_iq4_nl_ref(const float * GGML_RESTRICT x, block_iq4_nl * GGML_
 // ====================== TBQ: TurboQuant style KV cache quants
 
 // start from the block RMS, then twice: pick the nearest level and refit the scale by least squares
-// the backends use the same steps, ties go to the lower level
+// the backends use the same steps, ties go to the lower level; extreme/NaN blocks follow fp16 scale semantics
 static float quantize_block_tbq(const float * GGML_RESTRICT x, const int8_t * values, int nval, float sigma, uint8_t * L) {
     float mid[7];
     for (int k = 0; k < nval - 1; ++k) {
