@@ -465,22 +465,40 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-        // the table is [n_head*n_tokens, n_extent + 1], so the heads of one distance and token are a contiguous row for get_rows
-        // with kv_gpu the bias is built on the KV device (pin_kv), from the small Rcur and sinks, so it does not cross the link
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, Rcur, hparams.n_relative, n_head*n_tokens),
-                rel_bias(layer.attn_rel_bias, il));
-        pin_kv(table, il);
+        ggml_tensor * kq_b       = nullptr;
+        ggml_tensor * bias_table = nullptr;
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        table = ggml_sub(ctx0, table, ggml_reshape_2d(ctx0, sinks, n_head*n_tokens, 1));
-        pin_kv(table, il);
-        table = ggml_view_3d(ctx0, table, n_head, table->ne[1], n_tokens, table->nb[1], n_head*ggml_element_size(table), 0);
+        if (cparams.flash_attn && cparams.fused_indexed_bias) {
+            // [n_extent + 1, n_head, n_tokens] F32; flash attention looks up by rel_pos inline without a dense mask
+            ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias(layer.attn_rel_bias, il),
+                    ggml_reshape_2d(ctx0, Rcur, hparams.n_relative, n_head*n_tokens));
+            pin_kv(table, il);
 
-        ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
-        pin_kv(kq_b, il);
-        kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
-        kq_b = ggml_permute(ctx0, kq_b, 2, 0, 1, 3); // [n_kv, n_tokens/n_stream, n_head, n_stream], build_attn makes it contiguous
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            table = ggml_sub(ctx0,
+                    ggml_reshape_3d(ctx0, table, table->ne[0], n_head, n_tokens),
+                    ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            pin_kv(table, il);
+
+            bias_table = table;
+        } else {
+            // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
+            // the table is [n_head*n_tokens, n_extent + 1], so the heads of one distance and token are a contiguous row for get_rows
+            // with kv_gpu the bias is built on the KV device (pin_kv), from the small Rcur and sinks, so it does not cross the link
+            ggml_tensor * table = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, Rcur, hparams.n_relative, n_head*n_tokens),
+                    rel_bias(layer.attn_rel_bias, il));
+            pin_kv(table, il);
+
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            table = ggml_sub(ctx0, table, ggml_reshape_2d(ctx0, sinks, n_head*n_tokens, 1));
+            pin_kv(table, il);
+            table = ggml_view_3d(ctx0, table, n_head, table->ne[1], n_tokens, table->nb[1], n_head*ggml_element_size(table), 0);
+
+            kq_b = ggml_get_rows(ctx0, table, rel_pos);
+            pin_kv(kq_b, il);
+            kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
+            kq_b = ggml_permute(ctx0, kq_b, 2, 0, 1, 3); // [n_kv, n_tokens/n_stream, n_head, n_stream], build_attn makes it contiguous
+        }
 
         ggml_tensor *& zero_sinks = zero_sinks_of[n_head];
         if (!zero_sinks) {
@@ -490,7 +508,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         cur = build_attn(inp,
                 nullptr, nullptr, nullptr,
-                Qcur, Kcur, Vcur, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il);
+                Qcur, Kcur, Vcur, kq_b, bias_table, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);

@@ -260,7 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_TBQ3_0  = 44, // KV cache only: 3-bit codebook for rotated K/V
+        GGML_TYPE_TBQ2_0  = 45, // KV cache only: 2-bit codebook for rotated K/V
+        GGML_TYPE_COUNT   = 46,
     };
 
     // [TAG_GGML_PREC]

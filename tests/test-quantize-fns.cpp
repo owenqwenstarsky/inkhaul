@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <math.h>
+#include <random>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -340,6 +341,8 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+                type == GGML_TYPE_TBQ2_0  ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+                type == GGML_TYPE_TBQ3_0  ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -360,11 +363,11 @@ static int test_vec_dot_q(bool verbose) {
 
             const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, test_data.data(), test_data2.data(), nullptr, nullptr, 1);
             const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
-                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S
+                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_TBQ3_0
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_TBQ2_0
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
@@ -426,6 +429,40 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+// the TBQ codebooks are fit for rotated K/V, whose values are close to Gaussian: check the error stays near the Lloyd-Max optimum
+static int test_tbq_gaussian(bool verbose) {
+    const size_t n = 32*4096;
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist;
+    std::vector<float> x(n);
+    for (float & v : x) {
+        v = dist(rng);
+    }
+
+    int num_failed = 0;
+    for (const auto & [type, max_mse] : { std::pair{ GGML_TYPE_TBQ3_0, 0.032 }, std::pair{ GGML_TYPE_TBQ2_0, 0.112 } }) {
+        const auto * qfns = ggml_get_type_traits(type);
+        std::vector<uint8_t> q(ggml_row_size(type, n));
+        std::vector<float> y(n);
+        qfns->from_float_ref(x.data(), q.data(), n);
+        qfns->to_float(q.data(), y.data(), n);
+
+        double se = 0, sx = 0;
+        for (size_t i = 0; i < n; i++) {
+            se += (double)(x[i] - y[i])*(x[i] - y[i]);
+            sx += (double) x[i]*x[i];
+        }
+        const double mse = se/sx;
+        const bool failed = !(mse < max_mse);
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("%s gaussian relative MSE:        %s (%f, max %f)\n", ggml_type_name(type), RESULT_STR[failed], mse, max_mse);
+        }
+    }
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -449,6 +486,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_tbq_gaussian(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

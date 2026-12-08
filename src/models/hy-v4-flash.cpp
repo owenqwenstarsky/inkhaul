@@ -748,7 +748,12 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * ig = build_lora_mm(layer.indexer_kpool_gate, ik);
     cb(ig, "indexer_gate", il);
 
+    const llama_rot & lid_rot = inp_dsa->self_k_rot_lid[il];
+
     ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, iv, ig, 0), 2*n_idx, 1, n_tokens);
+    if (lid_rot) {
+        packed = llama_rot_fwd(ctx0, packed, lid_rot);
+    }
     ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, packed, inp_dsa->get_k_idxs_lid(), il));
 
     // the members of every pool, from the cache this ubatch just wrote to
@@ -757,6 +762,9 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     k_lid = ggml_view_2d(ctx0, k_lid, 2*n_idx, n_kv, k_lid->nb[2], 0);
 
     ggml_tensor * rows = ggml_get_rows(ctx0, k_lid, ggml_reshape_1d(ctx0, inp_pool->pool_idxs, kpool*n_pool));
+    if (lid_rot) {
+        rows = llama_rot_inv(ctx0, rows, lid_rot);
+    }
     rows = ggml_reshape_3d(ctx0, rows, 2*n_idx, kpool, n_pool);
 
     ggml_tensor * pv = ggml_view_3d(ctx0, rows, n_idx, kpool, n_pool, rows->nb[1], rows->nb[2], 0);
@@ -888,6 +896,12 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         auto * inp_dsa = inp_attn->get_dsa();
         const auto * mctx_mla = inp_dsa->mctx->get_mla();
 
+        const auto & k_rot = inp_dsa->self_k_rot_mla[il];
+        if (k_rot) {
+            Qcur = llama_rot_fwd(ctx0, Qcur, k_rot);
+            Kcur = llama_rot_fwd(ctx0, Kcur, k_rot);
+        }
+
         ggml_build_forward_expand(gf, Qcur);
         ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Kcur);
@@ -901,7 +915,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         ggml_tensor * k = mctx_mla->get_k(ctx0, il);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-        attn = build_attn_mha(Qcur, k, v, nullptr, sel, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il);
+        attn = build_attn_mha(Qcur, k, v, nullptr, sel, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il, k_rot);
     }
     cb(attn, "attn_kqv", il);
 

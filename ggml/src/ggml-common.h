@@ -166,6 +166,9 @@ typedef sycl::half2 ggml_half2;
 #define QI4_XS (QK_K / (4*QR4_XS))
 #define QR4_XS 2
 
+#define QI_TBQ (QK_TBQ / 4)
+#define QR_TBQ 1
+
 #define QI3_S (QK_K / (4*QR3_S))
 #define QR3_S 4
 
@@ -450,6 +453,26 @@ typedef struct {
     uint8_t qs[QK4_NL/2];
 } block_iq4_nl;
 static_assert(sizeof(block_iq4_nl) == sizeof(ggml_half) + QK4_NL/2, "wrong iq4_nl block size/padding");
+
+// TBQ (TurboQuant style) KV cache quants: codebook index per value, values in natural order
+// low 2 bits of value j: (qs[j/4] >> 2*(j%4)) & 3, high bit (tbq3 only): (qh[j/8] >> (j%8)) & 1
+#define QK_TBQ 32
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_TBQ/4];
+    uint8_t qh[QK_TBQ/8];
+} block_tbq3_0;
+static_assert(sizeof(block_tbq3_0) == sizeof(ggml_half) + QK_TBQ/4 + QK_TBQ/8, "wrong tbq3_0 block size/padding");
+
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_TBQ/4];
+} block_tbq2_0;
+static_assert(sizeof(block_tbq2_0) == sizeof(ggml_half) + QK_TBQ/4, "wrong tbq2_0 block size/padding");
+
+// codebook units per block RMS, the start scale of the quantizer
+#define TBQ3_SIGMA 59.07f
+#define TBQ2_SIGMA 83.85f
 
 typedef struct {
     ggml_half d;
@@ -1119,6 +1142,15 @@ GGML_TABLE_END()
 // TODO: fix name to kvalues_iq4_nl
 GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16)
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+GGML_TABLE_END()
+
+// Lloyd-Max levels for rotated (near Gaussian) values in RMS-normalized blocks of 32
+GGML_TABLE_BEGIN(int8_t, kvalues_tbq3, 8)
+    -127, -80, -45, -14, 14, 45, 80, 127,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(int8_t, kvalues_tbq2, 4)
+    -127, -37, 37, 127,
 GGML_TABLE_END()
 
 // e2m1 values (doubled), shared by MXFP4 and NVFP4

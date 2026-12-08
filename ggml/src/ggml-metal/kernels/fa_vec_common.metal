@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_ibias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -41,9 +42,11 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * mask,
         device const char * sinks,
         device const char * pad,
-        device       char * dst,
-        device const char * idx,
-        threadgroup  half * shmem_f16 [[threadgroup(0)]],
+        device       char  * dst,
+        device const char  * idx,
+        device const float * bias_tbl,
+        device const int   * bias_idx,
+        threadgroup  half  * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -165,6 +168,18 @@ kernel void kernel_flash_attn_ext_vec(
 
         // pointer to the mask
         device const half * pm_base = (device const half *) (mask + iq1*Q*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
+
+        device const float * pb[Q];
+        device const int   * pi[Q];
+
+        if (FC_flash_attn_ext_vec_has_ibias) {
+            FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                const int q_flat = iq3*args.ne01 + min((int) (iq1*Q + qq), args.ne01 - 1);
+
+                pb[qq] = bias_tbl + ((int64_t) q_flat*args.ne02 + iq2)*args.n_bins;
+                pi[qq] = bias_idx + (int64_t) q_flat*args.ne30;
+            }
+        }
 
         // sparse indices: the list of finite mask entries per query row
         // the sparse path requires Q == 1 (enforced by the host)
@@ -426,7 +441,15 @@ kernel void kernel_flash_attn_ext_vec(
             {
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     const float m = M[qq];
-                    const float s = ss[qq*C + tiisg];
+                    float s = ss[qq*C + tiisg];
+
+                    if (FC_flash_attn_ext_vec_has_ibias) {
+                        const int col = ic0*C + tiisg;
+                        if ((int) (iq1*Q + qq) < args.ne01 && col < args.ne30) {
+                            const float b = pb[qq][pi[qq][col]];
+                            s += FC_flash_attn_ext_vec_has_bias ? b*slope : b;
+                        }
+                    }
 
                     M[qq] = simd_max(max(M[qq], s));
 

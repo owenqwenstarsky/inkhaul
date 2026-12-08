@@ -234,6 +234,71 @@ void quantize_iq4_nl(device const float * src, device block_iq4_nl & dst) {
     dst.d = sumq2 > 0 ? sumqx/sumq2 : d;
 }
 
+// same steps as quantize_block_tbq in ggml-quants.c
+template <short N>
+static inline float quantize_block_tbq(device const float * src, constant float * values, float sigma, thread uint8_t * L) {
+#pragma METAL fp math_mode(safe)
+    float mid[N - 1];
+    for (short k = 0; k < N - 1; ++k) {
+        mid[k] = 0.5f*(values[k] + values[k + 1]);
+    }
+
+    float sumsq = 0.0f;
+    for (short j = 0; j < QK_TBQ; ++j) {
+        sumsq += src[j]*src[j];
+    }
+    if (sumsq == 0.0f) {
+        for (short j = 0; j < QK_TBQ; ++j) {
+            L[j] = 0;
+        }
+        return 0.0f;
+    }
+
+    float d = sqrt(sumsq/QK_TBQ)/sigma;
+    for (short r = 0; r < 2; ++r) {
+        const float id = 1.0f/d;
+        float sxc = 0.0f;
+        float scc = 0.0f;
+        for (short j = 0; j < QK_TBQ; ++j) {
+            const float v = src[j]*id;
+            uint8_t l = 0;
+            for (short k = 0; k < N - 1; ++k) {
+                l += v > mid[k];
+            }
+            L[j] = l;
+            sxc += src[j]*values[l];
+            scc += values[l]*values[l];
+        }
+        d = sxc/scc;
+    }
+    return d;
+}
+
+void quantize_tbq3_0(device const float * src, device block_tbq3_0 & dst) {
+#pragma METAL fp math_mode(safe)
+    uint8_t L[QK_TBQ];
+    dst.d = quantize_block_tbq<8>(src, kvalues_tbq3_f, TBQ3_SIGMA, L);
+    for (short i = 0; i < QK_TBQ/4; ++i) {
+        dst.qs[i] = (L[4*i] & 3) | ((L[4*i + 1] & 3) << 2) | ((L[4*i + 2] & 3) << 4) | ((L[4*i + 3] & 3) << 6);
+    }
+    for (short i = 0; i < QK_TBQ/8; ++i) {
+        uint8_t h = 0;
+        for (short j = 0; j < 8; ++j) {
+            h |= (L[8*i + j] >> 2) << j;
+        }
+        dst.qh[i] = h;
+    }
+}
+
+void quantize_tbq2_0(device const float * src, device block_tbq2_0 & dst) {
+#pragma METAL fp math_mode(safe)
+    uint8_t L[QK_TBQ];
+    dst.d = quantize_block_tbq<4>(src, kvalues_tbq2_f, TBQ2_SIGMA, L);
+    for (short i = 0; i < QK_TBQ/4; ++i) {
+        dst.qs[i] = L[4*i] | (L[4*i + 1] << 2) | (L[4*i + 2] << 4) | (L[4*i + 3] << 6);
+    }
+}
+
 void quantize_tq2_0(device const float * src, device block_tq2_0 & dst) {
 #pragma METAL fp math_mode(safe)
     float amax = 0.0f; // absolute max

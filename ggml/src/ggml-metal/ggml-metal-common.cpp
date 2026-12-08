@@ -14,7 +14,7 @@
 // 512 run on the simdgroup kernel and need no threadgroup memory. The wider ones allocate
 // float[N] per threadgroup, so they are only available where that fits.
 static bool ggml_metal_fwht_supported_size(int64_t n, size_t max_tg_mem) {
-    if (n == 64 || n == 128 || n == 256 || n == 512) {
+    if (n == 32 || n == 64 || n == 128 || n == 256 || n == 512) {
         return true;
     }
 

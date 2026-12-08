@@ -63,12 +63,23 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
+        ggml_type type_k_idx = type_k;
+        const bool idx_rot_ok =
+            model.hparams.indexer_kpool > 0 &&
+            model.hparams.indexer_head_size > 0 &&
+            model.hparams.indexer_head_size % 32 == 0;
+        if ((type_k_idx == GGML_TYPE_TBQ3_0 || type_k_idx == GGML_TYPE_TBQ2_0) && !idx_rot_ok) {
+            type_k_idx = hparams_idx.n_embd_head_k_full % ggml_blck_size(GGML_TYPE_Q8_0) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            LLAMA_LOG_WARN("%s: indexer key cache cannot use %s (indexer_head_size=%u must be a multiple of 32 for rotation), using %s instead\n",
+                    __func__, ggml_type_name(type_k), model.hparams.indexer_head_size, ggml_type_name(type_k_idx));
+        }
+
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, type_k_idx, type_k_idx, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", true);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {

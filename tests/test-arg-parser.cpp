@@ -221,6 +221,27 @@ static void test(void) {
     }
 
     {
+        // KV cache types, the sliding-window types default to the full ones
+        common_params kv_params;
+        assert(kv_params.cache_type_k_swa == GGML_TYPE_COUNT && kv_params.cache_type_v_swa == GGML_TYPE_COUNT);
+
+        argv = {"binary_name", "-m", "model_file.gguf", "-ctk", "tbq3_0", "-ctv", "tbq2_0", "-ctks", "q8_0", "--cache-type-v-swa", "iq4_nl"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), kv_params, LLAMA_EXAMPLE_COMMON));
+        assert(kv_params.cache_type_k     == GGML_TYPE_TBQ3_0);
+        assert(kv_params.cache_type_v     == GGML_TYPE_TBQ2_0);
+        assert(kv_params.cache_type_k_swa == GGML_TYPE_Q8_0);
+        assert(kv_params.cache_type_v_swa == GGML_TYPE_IQ4_NL);
+
+        const llama_context_params cparams = common_context_params_to_llama(kv_params);
+        assert(cparams.type_k_swa == GGML_TYPE_Q8_0 && cparams.type_v_swa == GGML_TYPE_IQ4_NL);
+
+        for (const char * opt : { "-ctk", "-ctks", "-ctvs" }) {
+            argv = {"binary_name", "-m", "model_file.gguf", opt, "tbq4_0"};
+            assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), kv_params, LLAMA_EXAMPLE_COMMON));
+        }
+    }
+
+    {
         common_params penalty_params;
         assert(penalty_params.sampling.penalty_last_n == 64);
         assert(penalty_params.sampling.dry_penalty_last_n == 64);
