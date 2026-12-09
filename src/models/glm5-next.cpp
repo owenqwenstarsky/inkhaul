@@ -269,6 +269,8 @@ public:
     ggml_tensor * new_pool_idxs = nullptr; // I32     [kpool*n_new]    members of the pools completed this ubatch
     ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into
 
+    std::vector<llama_rot> idx_rot;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0;
@@ -328,6 +330,8 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
     ggml_set_input(inp->new_pool_rep);
+
+    inp->idx_rot = mctx_idx->get_k_rot();
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -762,9 +766,15 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     ggml_tensor * ig = ggml_mul_mat(ctx0, layer.indexer_kpool_gate, cur);
     cb(ig, "indexer_gate", il);
 
+    const llama_rot & idx_rot = inp_kpool->idx_rot[il];
+
     // Cache rows store key | gate | pooled
+    ggml_tensor * ik_ig = ggml_concat(ctx0, ik, ig, 0);
+    if (idx_rot) {
+        ik_ig = llama_rot_fwd(ctx0, ik_ig, idx_rot);
+    }
     ggml_tensor * pzero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_indexer, n_tokens), 0.0f);
-    ggml_tensor * packed = ggml_concat(ctx0, ggml_concat(ctx0, ik, ig, 0), pzero, 0);
+    ggml_tensor * packed = ggml_concat(ctx0, ik_ig, pzero, 0);
     packed = ggml_reshape_3d(ctx0, packed, 3*n_embd_indexer, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
@@ -776,6 +786,9 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     // Pool the entries completed by this ubatch. The last one is a dummy when the ubatch completes none.
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_idxs);
+    if (idx_rot) {
+        rows = llama_rot_inv(ctx0, rows, idx_rot);
+    }
     rows = ggml_reshape_3d(ctx0, rows, 2*n_embd_indexer, kpool, n_new);
 
     ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], 0);
@@ -794,7 +807,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    ggml_tensor * pooled_store = idx_rot ? llama_rot_fwd(ctx0, pooled_new, idx_rot) : pooled_new;
+    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_store, inp_kpool->new_pool_rep));
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
     cb(pooled, "indexer_pool_k", il);
@@ -805,7 +819,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
         cb(weights, "indexer_weights", il);
 
-        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
+        ggml_tensor * iq_rot = idx_rot ? llama_rot_fwd(ctx0, iq, idx_rot) : iq;
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq_rot, pooled, weights, inp_kpool->pool_mask);
         cb(score, "indexer_score", il);
 
         const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
@@ -927,13 +942,19 @@ llama_model_glm5_next::graph::build_dsa_layer(
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
     }
 
+    const auto & k_rot = inp_attn->self_k_rot[il];
+    if (k_rot) {
+        q_absorbed = llama_rot_fwd(ctx0, q_absorbed, k_rot);
+        kv_cmpr    = llama_rot_fwd(ctx0, kv_cmpr,    k_rot);
+    }
+
     ggml_build_forward_expand(gf, q_absorbed);
     ggml_build_forward_expand(gf, kv_cmpr);
     ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, kv_cmpr, inp_attn->get_k_idxs(), il));
 
     cb(sel, "kq_mask_dsa", il);
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, nullptr, sel, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, nullptr, sel, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il, k_rot);
     cb(out, "kqv_out", il);
 
     out = ggml_mul_mat(ctx0, layer.wo, out);

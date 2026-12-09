@@ -260,12 +260,21 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
 
     const int64_t n_embd_head = q_cur->ne[0];
     const int64_t n_route     = n_head/n_head_kv; // the query heads of the first KV head
+    const llama_rot & k_rot   = inp_attn->self_k_rot[il];
+    const llama_rot & v_rot   = inp_attn->self_v_rot[il];
 
     if (k_cur) {
         k_cur = ggml_round_nvfp4(ctx0, k_cur);
         v_cur = ggml_round_nvfp4(ctx0, v_cur);
         cb(k_cur, "Kcur_nvfp4", il);
         cb(v_cur, "Vcur_nvfp4", il);
+
+        if (k_rot) {
+            k_cur = llama_rot_fwd(ctx0, k_cur, k_rot);
+        }
+        if (v_rot) {
+            v_cur = llama_rot_fwd(ctx0, v_cur, v_rot);
+        }
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp_attn->get_k_idxs(), il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp_attn->get_v_idxs(), il));
@@ -309,7 +318,11 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
                 ggml_tensor * slab = ggml_view_2d(ctx0, k_mem, n_embd_head, n_blk, k_mem->nb[1], m*n_blk*k_mem->nb[1]);
                 k_blk = k_blk ? ggml_add(ctx0, k_blk, slab) : slab;
             }
-            k_blk = ggml_round_nvfp4(ctx0, ggml_scale(ctx0, k_blk, 1.0f/bs));
+            k_blk = ggml_scale(ctx0, k_blk, 1.0f/bs);
+            if (k_rot) {
+                k_blk = llama_rot_inv(ctx0, k_blk, k_rot);
+            }
+            k_blk = ggml_round_nvfp4(ctx0, k_blk);
             k_blk = ggml_reshape_4d(ctx0, k_blk, n_embd_head, 1, n_blk, 1);
             cb(k_blk, "k_pool_blocks", il);
 
@@ -323,7 +336,8 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
     }
     GGML_ASSERT(pool != nullptr);
 
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q_route, k_route, w_route, pool); // [n_kv, n_tokens]
+    ggml_tensor * q_route_rot = k_rot ? llama_rot_fwd(ctx0, q_route, k_rot) : q_route;
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q_route_rot, k_route, w_route, pool); // [n_kv, n_tokens]
     cb(score, "route_score", il);
 
     ggml_tensor * top_k = ggml_top_k(ctx0, score, std::min<int64_t>(hparams.indexer_top_k, n_kv));
@@ -337,8 +351,13 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
 
     const int64_t n_attended = hparams.indexer_top_k + KOLIBRI_N_SINK + KOLIBRI_N_RECENT;
 
-    ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, n_attended, kq_scale, il);
+    ggml_tensor * q_attn = k_rot ? llama_rot_fwd(ctx0, q_cur, k_rot) : q_cur;
+    ggml_tensor * cur = build_attn_mha(q_attn, k, v, nullptr, kq_mask, nullptr, nullptr, nullptr, n_attended, kq_scale, il);
     cb(cur, "kqv_out", il);
+
+    if (v_rot) {
+        cur = llama_rot_inv(ctx0, cur, v_rot);
+    }
 
     return build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
 }

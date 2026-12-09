@@ -5197,6 +5197,118 @@ void quantize_row_iq4_nl_ref(const float * GGML_RESTRICT x, block_iq4_nl * GGML_
     }
 }
 
+// ====================== TBQ: TurboQuant style KV cache quants
+
+// start from the block RMS, then twice: pick the nearest level and refit the scale by least squares
+// the backends use the same steps, ties go to the lower level; extreme/NaN blocks follow fp16 scale semantics
+static float quantize_block_tbq(const float * GGML_RESTRICT x, const int8_t * values, int nval, float sigma, uint8_t * L) {
+    float mid[7];
+    for (int k = 0; k < nval - 1; ++k) {
+        mid[k] = 0.5f*(values[k] + values[k + 1]);
+    }
+
+    float sumsq = 0;
+    for (int j = 0; j < QK_TBQ; ++j) {
+        sumsq += x[j]*x[j];
+    }
+    if (sumsq == 0) {
+        memset(L, 0, QK_TBQ);
+        return 0;
+    }
+
+    float d = sqrtf(sumsq/QK_TBQ)/sigma;
+    for (int r = 0; r < 2; ++r) {
+        const float id = 1.0f/d;
+        float sxc = 0;
+        float scc = 0;
+        for (int j = 0; j < QK_TBQ; ++j) {
+            const float v = x[j]*id;
+            int l = 0;
+            for (int k = 0; k < nval - 1; ++k) {
+                l += v > mid[k];
+            }
+            L[j] = l;
+            sxc += x[j]*values[l];
+            scc += values[l]*values[l];
+        }
+        d = sxc/scc;
+    }
+    return d;
+}
+
+void quantize_row_tbq3_0_ref(const float * GGML_RESTRICT x, block_tbq3_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TBQ == 0);
+    const int64_t nb = k / QK_TBQ;
+
+    uint8_t L[QK_TBQ];
+    for (int64_t i = 0; i < nb; i++) {
+        y[i].d = GGML_FP32_TO_FP16(quantize_block_tbq(x + i*QK_TBQ, kvalues_tbq3, 8, TBQ3_SIGMA, L));
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        memset(y[i].qh, 0, sizeof(y[i].qh));
+        for (int j = 0; j < QK_TBQ; ++j) {
+            y[i].qs[j/4] |= (L[j] & 3) << 2*(j%4);
+            y[i].qh[j/8] |= (L[j] >> 2) << (j%8);
+        }
+    }
+}
+
+void quantize_row_tbq2_0_ref(const float * GGML_RESTRICT x, block_tbq2_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TBQ == 0);
+    const int64_t nb = k / QK_TBQ;
+
+    uint8_t L[QK_TBQ];
+    for (int64_t i = 0; i < nb; i++) {
+        y[i].d = GGML_FP32_TO_FP16(quantize_block_tbq(x + i*QK_TBQ, kvalues_tbq2, 4, TBQ2_SIGMA, L));
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        for (int j = 0; j < QK_TBQ; ++j) {
+            y[i].qs[j/4] |= L[j] << 2*(j%4);
+        }
+    }
+}
+
+void dequantize_row_tbq3_0(const block_tbq3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TBQ == 0);
+    const int64_t nb = k / QK_TBQ;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_TBQ; ++j) {
+            const int l = ((x[i].qs[j/4] >> 2*(j%4)) & 3) | (((x[i].qh[j/8] >> (j%8)) & 1) << 2);
+            y[i*QK_TBQ + j] = d*kvalues_tbq3[l];
+        }
+    }
+}
+
+void dequantize_row_tbq2_0(const block_tbq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TBQ == 0);
+    const int64_t nb = k / QK_TBQ;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_TBQ; ++j) {
+            y[i*QK_TBQ + j] = d*kvalues_tbq2[(x[i].qs[j/4] >> 2*(j%4)) & 3];
+        }
+    }
+}
+
+size_t quantize_tbq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    const size_t row_size = ggml_row_size(GGML_TYPE_TBQ3_0, n_per_row);
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_tbq3_0_ref(src + row*n_per_row, (block_tbq3_0 *)((char *) dst + row*row_size), n_per_row);
+    }
+    return nrow*row_size;
+}
+
+size_t quantize_tbq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    const size_t row_size = ggml_row_size(GGML_TYPE_TBQ2_0, n_per_row);
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_tbq2_0_ref(src + row*n_per_row, (block_tbq2_0 *)((char *) dst + row*row_size), n_per_row);
+    }
+    return nrow*row_size;
+}
+
 size_t quantize_iq4_xs(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     GGML_ASSERT(n_per_row%QK_K == 0);
     int64_t nblock = n_per_row/QK_K;
@@ -5753,6 +5865,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ4_NL:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_nl, data, nb);
+            } break;
+        case GGML_TYPE_TBQ3_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tbq3_0, data, nb);
+            } break;
+        case GGML_TYPE_TBQ2_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tbq2_0, data, nb);
             } break;
 
         case GGML_TYPE_I8:

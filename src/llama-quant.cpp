@@ -3244,6 +3244,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
 
+        if (metadata[i].target_type == GGML_TYPE_TBQ3_0 || metadata[i].target_type == GGML_TYPE_TBQ2_0) {
+            throw std::runtime_error(format("%s: %s is a KV cache type, it cannot store weights", metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
+        }
+
         if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",

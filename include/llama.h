@@ -418,6 +418,11 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
+        // data types for the sliding-window K/V cache, GGML_TYPE_COUNT = same as type_k/type_v [EXPERIMENTAL]
+        // ignored by models without a separate sliding-window cache
+        enum ggml_type type_k_swa;
+        enum ggml_type type_v_swa;
+
         size_t longhaul_cache_size; // LongHaul: device cache in bytes for the experts kept on disk (default: 512 MiB, must be > 0 for such models)
         // LongHaul: cache size in bytes per device of the model, size: llama_max_devices(), 0 = not set (NULL: none set)
         // longhaul_cache_size is then the total of the devices that are not set

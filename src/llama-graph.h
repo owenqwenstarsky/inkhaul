@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-impl.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -45,6 +46,7 @@ enum llm_graph_type {
 enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN,
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    LLM_FUSED_OP_FLASH_ATTN_INDEXED_BIAS,
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
@@ -317,8 +319,8 @@ public:
     llm_attn_mask self_attn_mask;
 
     // note: assumes v_rot^2 == I
-    std::vector<ggml_tensor *> self_k_rot;
-    std::vector<ggml_tensor *> self_v_rot;
+    std::vector<llama_rot> self_k_rot;
+    std::vector<llama_rot> self_v_rot;
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
@@ -355,6 +357,8 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    std::vector<llama_rot> self_k_rot;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
@@ -388,6 +392,9 @@ public:
 
     llm_attn_mask self_attn_mask_mla;
     llm_attn_mask self_attn_mask_lid;
+
+    std::vector<llama_rot> self_k_rot_mla;
+    std::vector<llama_rot> self_k_rot_lid;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -454,11 +461,11 @@ public:
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
-    std::vector<ggml_tensor *> self_k_rot;
-    std::vector<ggml_tensor *> self_v_rot;
+    std::vector<llama_rot> self_k_rot;
+    std::vector<llama_rot> self_v_rot;
 
-    std::vector<ggml_tensor *> self_k_rot_swa;
-    std::vector<ggml_tensor *> self_v_rot_swa;
+    std::vector<llama_rot> self_k_rot_swa;
+    std::vector<llama_rot> self_v_rot_swa;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -1060,7 +1067,10 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+      const llama_rot &   v_mla_rot    = {},
+          ggml_tensor *   bias_table   = nullptr,
+          ggml_tensor *   bias_indices = nullptr) const;
 
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
@@ -1189,7 +1199,7 @@ struct llm_graph_context {
             uint32_t extent,
             uint32_t extent_swa) const;
 
-    // kq_b is added to the KQ mask, after the KQ scale
+    // kq_b is added to the KQ mask, after the KQ scale (or bias_table is looked up inline via self_rel_pos)
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,
@@ -1199,6 +1209,7 @@ struct llm_graph_context {
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
             ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
+            ggml_tensor * bias_table, // [n_bins, n_head_q, n_tokens] F32, or nullptr to use kq_b
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il) const;

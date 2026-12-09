@@ -10,6 +10,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-impl.h"
 #include "ggml-rpc.h"
 
 #include <algorithm>
@@ -6290,6 +6291,759 @@ static int test_hy_v4_flash(const std::string & arch_filter, const size_t seed, 
     return all_ok ? 0 : 1;
 }
 
+// a context for the KV cache tests: the types of the full and the sliding-window cache, and the flash attention mode
+static llama_context_ptr get_ctx_kv(llama_model * model, ggml_type type_k, ggml_type type_v, ggml_type type_k_swa, ggml_type type_v_swa,
+        llama_flash_attn_type flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO, kq_capture * cap = nullptr) {
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.type_k          = type_k;
+    ctx_params.type_v          = type_v;
+    ctx_params.type_k_swa      = type_k_swa;
+    ctx_params.type_v_swa      = type_v_swa;
+    ctx_params.flash_attn_type = flash_attn;
+    if (cap) {
+        ctx_params.cb_eval           = kq_capture_cb;
+        ctx_params.cb_eval_user_data = cap;
+    }
+    return llama_context_ptr(llama_init_from_model(model, ctx_params));
+}
+
+// llama_rot_inv(llama_rot_fwd(x)) must give x back, with and without the random signs, for n = 32 and 128; returns the worst NMSE
+static double rot_roundtrip_nmse(ggml_backend_dev_t dev, size_t seed) {
+    double worst = 0.0;
+    for (const int64_t n : { 32, 128 }) {
+        const int64_t n_x = 3*n; // a row of 3 heads
+        const int64_t n_r = 5;
+
+        std::mt19937 rng(seed + (size_t) n);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<float> x(n_x*n_r), mat(n*n), sign(n);
+        for (float & v : x) {
+            v = dist(rng);
+        }
+        for (int64_t i = 0; i < n; i++) {
+            for (int64_t j = 0; j < n; j++) {
+                mat[i*n + j] = (__builtin_popcountll(i & j) % 2 ? -1.0f : 1.0f) / std::sqrt((float) n);
+            }
+            sign[i] = rng() % 2 ? -1.0f : 1.0f;
+        }
+
+        ggml_init_params params = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * t_x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_x, n_r);
+        ggml_tensor * t_mat  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, n);
+        ggml_tensor * t_sign = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+
+        auto roundtrip = [&](bool use_sign) {
+            llama_rot rot;
+            rot.mat  = t_mat;
+            rot.sign = use_sign ? t_sign : nullptr;
+            return llama_rot_inv(ctx.get(), llama_rot_fwd(ctx.get(), t_x, rot), rot);
+        };
+        ggml_tensor * out_sign  = roundtrip(true);
+        ggml_tensor * out_plain = roundtrip(false);
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out_sign);
+        ggml_build_forward_expand(gf, out_plain);
+
+        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        ggml_backend_tensor_set(t_x,    x.data(),    0, ggml_nbytes(t_x));
+        ggml_backend_tensor_set(t_mat,  mat.data(),  0, ggml_nbytes(t_mat));
+        ggml_backend_tensor_set(t_sign, sign.data(), 0, ggml_nbytes(t_sign));
+        if (ggml_backend_graph_compute(backend.get(), gf) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to compute the rotation graph");
+        }
+
+        for (ggml_tensor * out : { out_sign, out_plain }) {
+            std::vector<float> y(n_x*n_r);
+            ggml_backend_tensor_get(out, y.data(), 0, ggml_nbytes(out));
+            worst = std::max(worst, nmse(x, y));
+        }
+    }
+    return worst;
+}
+
+// KV cache types on inkling2 and inkling2_loop with 128-wide heads, so that the cache rotation (and the TBQ signs) applies:
+// the logits of a prompt longer than n_ubatch (non-vec flash attention) and of 1-3 token steps (vec flash attention)
+// must stay within a per-type NMSE of the F16 cache; a TBQ cache must survive a state save/load,
+// and must be refused where the rotation cannot be built; a K-shift of a TBQ cache must rotate back and forth with the signs
+static int test_kv_types(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const bool run_inkling = arch_matches(arch_filter, LLM_ARCH_INKLING2) || arch_matches(arch_filter, LLM_ARCH_INKLING2_LOOP);
+    const bool run_kshift  = arch_matches(arch_filter, LLM_ARCH_BAILINGMOE2);
+    const bool run_mla     = arch_matches(arch_filter, LLM_ARCH_BAILINGMOE3) ||
+                             arch_matches(arch_filter, LLM_ARCH_GLM5_NEXT)   ||
+                             arch_matches(arch_filter, LLM_ARCH_HY_V4_FLASH) ||
+                             arch_matches(arch_filter, LLM_ARCH_QWEN4EXP);
+    if (!run_inkling && !run_kshift && !run_mla) {
+        return 0;
+    }
+
+    std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs = { { "CPU", {} } };
+    if (ggml_backend_dev_t gpu = get_gpu(target_backend, nullptr)) {
+        configs.push_back({ ggml_backend_dev_name(gpu), { gpu } });
+    }
+
+    const ggml_type F16 = GGML_TYPE_F16;
+    const ggml_type DEF = GGML_TYPE_COUNT; // the sliding-window cache takes the full cache types
+
+    struct kv_variant {
+        const char * name;
+        ggml_type    type_k;
+        ggml_type    type_v;
+        ggml_type    type_k_swa;
+        ggml_type    type_v_swa;
+        double       nmse_max; // about 2x the worst of 8 seeds on both archs, CPU and Metal
+    };
+    const std::vector<kv_variant> variants = {
+        { "q8_0",                  GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0,   DEF,            DEF,            1e-4 },
+        { "q4_0",                  GGML_TYPE_Q4_0,   GGML_TYPE_Q4_0,   DEF,            DEF,            3e-2 },
+        { "iq4_nl",                GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, DEF,            DEF,            3e-2 },
+        { "tbq3_0",                GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF,            DEF,            1e-1 },
+        { "tbq2_0",                GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ2_0, DEF,            DEF,            4e-1 },
+        { "tbq3_0, SWA q8_0",      GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1e-2 },
+    };
+
+    bool all_ok = true;
+    auto report = [&](const std::string & name, bool ok, const std::string & detail) {
+        LOG("KV types %s: %s (%s)\n", name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    };
+    auto nmse_str = [](double v) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "NMSE %.2e", v);
+        return std::string(buf);
+    };
+
+    for (const auto & [dev_name, devs] : configs) {
+        // the rotation must be its own inverse on this backend, with the fast Walsh-Hadamard path
+        {
+            ggml_backend_dev_t dev = devs.empty() ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : devs[0];
+            bool ok = true;
+            std::string detail;
+            try {
+                const double v = rot_roundtrip_nmse(dev, seed);
+                detail = nmse_str(v);
+                ok = v <= 1e-10;
+            } catch (const std::exception & err) {
+                ok = false;
+                detail = err.what();
+            }
+            report(std::string("rotation round trip (") + dev_name + ")", ok, detail);
+        }
+
+        if (run_inkling) {
+            for (const llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
+                if (!arch_matches(arch_filter, arch)) {
+                    continue;
+                }
+                const std::string prefix = std::string(llama_arch_name(arch)) + " (" + dev_name + ")";
+
+                // a prompt over n_ubatch = 64 and past the window (n_ctx/8 = 32), then steps of 1 to 3 tokens
+                const uint32_t n_prompt = 100;
+                const std::vector<llama_token> tokens = get_tokens(n_prompt + 20, 128, seed);
+
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+                gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_KEY_LENGTH).c_str(),   128);
+                gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_VALUE_LENGTH).c_str(), 128);
+
+                try {
+                    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+
+                    llama_context_ptr lctx_ref = get_ctx_kv(model.get(), F16, F16, DEF, DEF);
+                    if (!lctx_ref) {
+                        throw std::runtime_error("failed to create the F16 context");
+                    }
+                    const std::vector<float> logits_ref = get_logits_steps(model.get(), lctx_ref.get(), tokens, n_prompt);
+
+                    for (const kv_variant & v : variants) {
+                        bool ok = true;
+                        std::string detail;
+                        try {
+                            llama_context_ptr lctx;
+                            const std::string log = capture_log([&]() {
+                                lctx = get_ctx_kv(model.get(), v.type_k, v.type_v, v.type_k_swa, v.type_v_swa);
+                            });
+                            if (!lctx) {
+                                throw std::runtime_error("failed to create llama context");
+                            }
+                            const double nmse_val = nmse(logits_ref, get_logits_steps(model.get(), lctx.get(), tokens, n_prompt));
+                            detail = nmse_str(nmse_val) + ", max " + nmse_str(v.nmse_max).substr(5);
+                            ok = nmse_val <= v.nmse_max;
+                            if (!getenv("LLAMA_INDEXED_BIAS_DISABLE") &&
+                                log.find("Flash Attention with indexed bias enabled") == std::string::npos) {
+                                ok = false;
+                                detail += ", indexed bias not enabled";
+                            }
+                        } catch (const std::exception & err) {
+                            ok = false;
+                            detail = err.what();
+                        }
+                        report(prefix + ", " + v.name, ok, detail);
+                    }
+
+                    // a saved TBQ cache restores bit for bit
+                    {
+                        bool ok = true;
+                        std::string detail;
+                        try {
+                            const uint32_t n_prefix = 80;
+                            const uint32_t n_probe  = 8;
+                            const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                            auto probe_logits = [&](llama_context * lctx) {
+                                decode_range(lctx, tokens.data() + n_prefix, n_probe, n_prefix, 0, true);
+                                std::vector<float> ret;
+                                for (uint32_t i = 0; i < n_probe; i++) {
+                                    const float * logits_ith = llama_get_logits_ith(lctx, i);
+                                    ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+                                }
+                                return ret;
+                            };
+                            const ggml_type T = GGML_TYPE_TBQ3_0;
+                            llama_context_ptr lctx  = get_ctx_kv(model.get(), T, T, DEF, DEF);
+                            llama_context_ptr lctx2 = get_ctx_kv(model.get(), T, T, DEF, DEF);
+                            if (!lctx || !lctx2) {
+                                throw std::runtime_error("failed to create llama context");
+                            }
+                            decode_range(lctx.get(), tokens.data(), n_prefix, 0, 0, false);
+                            std::vector<uint8_t> state(llama_state_seq_get_size(lctx.get(), 0));
+                            if (llama_state_seq_get_data(lctx.get(), state.data(), state.size(), 0) != state.size()) {
+                                throw std::runtime_error("failed to save the sequence state");
+                            }
+                            const std::vector<float> logits_a = probe_logits(lctx.get());
+                            if (llama_state_seq_set_data(lctx2.get(), state.data(), state.size(), 0) != state.size()) {
+                                throw std::runtime_error("failed to restore the sequence state");
+                            }
+                            const double nmse_val = nmse(logits_a, probe_logits(lctx2.get()));
+                            detail = nmse_str(nmse_val);
+                            ok = nmse_val <= 1e-10;
+                        } catch (const std::exception & err) {
+                            ok = false;
+                            detail = err.what();
+                        }
+                        report(prefix + ", tbq3_0 state save/load", ok, detail);
+                    }
+
+                    // a quantized sliding-window V cache needs flash attention like the full one
+                    {
+                        bool failed = false;
+                        capture_log([&]() {
+                            failed = get_ctx_kv(model.get(), F16, F16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, LLAMA_FLASH_ATTN_TYPE_DISABLED) == nullptr;
+                        });
+                        report(prefix + ", quantized SWA V without flash attention refused", failed, failed ? "refused" : "accepted");
+                    }
+                } catch (const std::exception & err) {
+                    report(prefix, false, err.what());
+                }
+
+                // the fixture's 32-wide heads now use 32-wide FWHT rotation; turning rotation off still warns
+                try {
+                    gguf_context_ptr gguf_ctx32 = get_gguf_ctx(arch, true);
+                    llama_model_ptr model = get_model(gguf_ctx32.get(), nullptr, seed, stdev, devs);
+                    llama_context_ptr lctx_f16 = get_ctx_kv(model.get(), F16, F16, DEF, DEF);
+                    if (!lctx_f16) {
+                        throw std::runtime_error("failed to create the F16 context");
+                    }
+                    const std::vector<float> logits_32 = get_logits_steps(model.get(), lctx_f16.get(), tokens, n_prompt);
+
+                    llama_context_ptr lctx_tbq;
+                    const std::string log = capture_log([&]() {
+                        lctx_tbq = get_ctx_kv(model.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF);
+                    });
+                    if (!lctx_tbq) {
+                        throw std::runtime_error("failed to create tbq3_0 context");
+                    }
+                    const bool has_rot32 = log.find("n_rot_k = 32, n_embd_head_k_all = 32") != std::string::npos;
+                    const double nmse_32 = nmse(logits_32, get_logits_steps(model.get(), lctx_tbq.get(), tokens, n_prompt));
+                    report(prefix + ", tbq3_0 with 32-wide heads", has_rot32 && nmse_32 <= 1.5e-1,
+                            nmse_str(nmse_32) + (has_rot32 ? ", n_rot=32" : ", missing n_rot=32"));
+
+                    llama_model_set_attn_rot(model.get(), false);
+                    bool created = false;
+                    const std::string log2 = capture_log([&]() {
+                        created = get_ctx_kv(model.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF) != nullptr;
+                    });
+                    const bool warned = log2.find("without attention rotation") != std::string::npos;
+                    report(prefix + ", tbq3_0 with the rotation turned off warns", created && warned,
+                            created ? (warned ? "warned" : "no warning") : "refused");
+                } catch (const std::exception & err) {
+                    report(prefix + ", 32-wide heads", false, err.what());
+                }
+
+                // unequal head sizes across SWA (96-wide -> n_rot=32) and full (128-wide -> n_rot=128/64) layers
+                if (arch == LLM_ARCH_INKLING2) {
+                    try {
+                        gguf_context_ptr gguf_mix = get_gguf_ctx(arch, true);
+                        gguf_set_val_u32(gguf_mix.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_KEY_LENGTH).c_str(),       128);
+                        gguf_set_val_u32(gguf_mix.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_VALUE_LENGTH).c_str(),     128);
+                        gguf_set_val_u32(gguf_mix.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_KEY_LENGTH_SWA).c_str(),   96);
+                        gguf_set_val_u32(gguf_mix.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_VALUE_LENGTH_SWA).c_str(), 96);
+                        llama_model_ptr model = get_model(gguf_mix.get(), nullptr, seed, stdev, devs);
+
+                        llama_context_ptr lctx_f16 = get_ctx_kv(model.get(), F16, F16, DEF, DEF);
+                        if (!lctx_f16) {
+                            throw std::runtime_error("failed to create the F16 context");
+                        }
+                        const std::vector<float> logits_mix = get_logits_steps(model.get(), lctx_f16.get(), tokens, n_prompt);
+
+                        llama_context_ptr lctx_tbq;
+                        const std::string log = capture_log([&]() {
+                            lctx_tbq = get_ctx_kv(model.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF);
+                        });
+                        if (!lctx_tbq) {
+                            throw std::runtime_error("failed to create tbq3_0 context");
+                        }
+                        const bool has_full = log.find("n_rot_k = 128, n_embd_head_k_all = 128") != std::string::npos;
+                        const bool has_swa  = log.find("n_rot_k = 32, n_embd_head_k_all = 96")   != std::string::npos;
+                        const double nmse_mix = nmse(logits_mix, get_logits_steps(model.get(), lctx_tbq.get(), tokens, n_prompt));
+                        report(prefix + ", tbq3_0 with 128/96-wide heads", has_full && has_swa && nmse_mix <= 1.5e-1,
+                                nmse_str(nmse_mix) + (has_full && has_swa ? ", n_rot=128/32" : ", missing n_rot"));
+
+                        // non-TBQ quant types must keep master's % 64 rule (n_rot=0 on 96-wide SWA heads)
+                        llama_context_ptr lctx_q8;
+                        const std::string log_q8 = capture_log([&]() {
+                            lctx_q8 = get_ctx_kv(model.get(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, DEF, DEF);
+                        });
+                        const bool q8_full = log_q8.find("n_rot_k = 128, n_embd_head_k_all = 128") != std::string::npos;
+                        const bool q8_swa  = log_q8.find("n_rot_k = 0, n_embd_head_k_all = 96")    != std::string::npos;
+                        report(prefix + ", q8_0 with 128/96-wide heads keeps % 64 rule", lctx_q8 && q8_full && q8_swa,
+                                q8_full && q8_swa ? "n_rot=128/0" : "unexpected n_rot");
+                    } catch (const std::exception & err) {
+                        report(prefix + ", 128/96-wide heads", false, err.what());
+                    }
+                }
+            }
+        }
+
+        // MLA (bailingmoe3, glm5-next, hy_v4_flash) and sparse GQA (qwen4exp) with TBQ/IQ4_NL:
+        // tests MLA 64-wide rotation + pre-wv_b inverse rotation, Metal dk=512/576 vec FA (dense and sparse),
+        // rotated TBQ indexer caches (and q8_0 fallback when indexer_head_size % 64 != 0), and MLA K-shift
+        if (run_mla) {
+            auto filter_idx_scores = [](const kq_capture & cap) {
+                std::vector<std::pair<std::string, std::vector<float>>> out;
+                for (const auto & e : cap.data) {
+                    if (strncmp(e.first.c_str(), "indexer_score-", 14) == 0) {
+                        out.push_back(e);
+                    }
+                }
+                return out;
+            };
+
+            for (const llm_arch arch : { LLM_ARCH_BAILINGMOE3, LLM_ARCH_GLM5_NEXT, LLM_ARCH_HY_V4_FLASH, LLM_ARCH_QWEN4EXP }) {
+                if (!arch_matches(arch_filter, arch)) {
+                    continue;
+                }
+                const std::string prefix = std::string(llama_arch_name(arch)) + " (" + dev_name + ")";
+                const bool has_indexer = arch != LLM_ARCH_BAILINGMOE3;
+                const bool has_swa     = arch == LLM_ARCH_HY_V4_FLASH;
+
+                const uint32_t n_prompt = 100;
+                const std::vector<llama_token> tokens = get_tokens(n_prompt + 20, 128, seed);
+
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+                if (has_indexer) {
+                    // keep n_kv_max <= 4096 so Metal runs the sparse FA path while still selecting every token in the 256-cell context
+                    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 256);
+                }
+                if (arch == LLM_ARCH_HY_V4_FLASH) {
+                    // match the real model's 128-wide indexer so rotated TBQ runs on the indexer cache
+                    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_KEY_LENGTH).c_str(), 128);
+                }
+
+                try {
+                    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+
+                    kq_capture cap_ref;
+                    cap_ref.active = has_indexer;
+                    llama_context_ptr lctx_ref = get_ctx_kv(model.get(), F16, F16, DEF, DEF, LLAMA_FLASH_ATTN_TYPE_AUTO, has_indexer ? &cap_ref : nullptr);
+                    if (!lctx_ref) {
+                        throw std::runtime_error("failed to create the F16 context");
+                    }
+                    const std::vector<float> logits_ref = get_logits_steps(model.get(), lctx_ref.get(), tokens, n_prompt);
+                    const auto idx_ref = filter_idx_scores(cap_ref);
+                    if (has_indexer && idx_ref.empty()) {
+                        throw std::runtime_error("no indexer_score tensors captured");
+                    }
+
+                    std::vector<kv_variant> mla_variants = {
+                        { "iq4_nl", GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, DEF, DEF, 3e-2   },
+                        { "tbq3_0", GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF, 1.5e-1 },
+                        { "tbq2_0", GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ2_0, DEF, DEF, 7e-1   },
+                    };
+                    if (has_swa) {
+                        mla_variants.push_back({ "tbq3_0, SWA q8_0", GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 1e-1 });
+                    }
+
+                    for (const kv_variant & v : mla_variants) {
+                        bool ok = true;
+                        std::string detail;
+                        try {
+                            kq_capture cap;
+                            cap.active = has_indexer;
+                            llama_context_ptr lctx;
+                            const std::string log = capture_log([&]() {
+                                lctx = get_ctx_kv(model.get(), v.type_k, v.type_v, v.type_k_swa, v.type_v_swa,
+                                        LLAMA_FLASH_ATTN_TYPE_AUTO, has_indexer ? &cap : nullptr);
+                            });
+                            if (!lctx) {
+                                throw std::runtime_error("failed to create llama context");
+                            }
+                            const bool is_tbq = v.type_k == GGML_TYPE_TBQ3_0 || v.type_k == GGML_TYPE_TBQ2_0;
+                            const bool warned = log.find("indexer key cache cannot use") != std::string::npos;
+                            const double nmse_val = nmse(logits_ref, get_logits_steps(model.get(), lctx.get(), tokens, n_prompt));
+                            detail = nmse_str(nmse_val) + ", max " + nmse_str(v.nmse_max).substr(5);
+                            ok = nmse_val <= v.nmse_max;
+                            if (has_indexer) {
+                                const double idx_max = v.type_k == GGML_TYPE_TBQ2_0 ? 9e-1 : v.type_k == GGML_TYPE_TBQ3_0 ? 3e-1 : 7e-2;
+                                const kq_diff idx_diff = compare_kq(idx_ref, filter_idx_scores(cap), idx_max);
+                                detail += ", idx " + nmse_str(idx_diff.worst);
+                                if (!(idx_diff.worst <= idx_max)) {
+                                    ok = false;
+                                }
+                                if (is_tbq) {
+                                    const int idx_row = arch == LLM_ARCH_GLM5_NEXT ? 384 : 256;
+                                    const std::string want_rot = "n_rot_k = 64, n_embd_head_k_all = " + std::to_string(idx_row);
+                                    if (warned) {
+                                        ok = false;
+                                        detail += ", unexpected indexer fallback warning";
+                                    }
+                                    if (log.find(want_rot) == std::string::npos) {
+                                        ok = false;
+                                        detail += ", missing indexer rotation";
+                                    }
+                                }
+                            }
+                        } catch (const std::exception & err) {
+                            ok = false;
+                            detail = err.what();
+                        }
+                        report(prefix + ", " + v.name, ok, detail);
+                    }
+
+                    // state save/load round trip on rotated TBQ cache (MLA and rotated indexer)
+                    if (arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_QWEN4EXP) {
+                        bool ok = true;
+                        std::string detail;
+                        try {
+                            const uint32_t n_prefix = 80;
+                            const uint32_t n_probe  = 8;
+                            const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                            auto probe_logits = [&](llama_context * lctx) {
+                                decode_range(lctx, tokens.data() + n_prefix, n_probe, n_prefix, 0, true);
+                                std::vector<float> ret;
+                                for (uint32_t i = 0; i < n_probe; i++) {
+                                    const float * logits_ith = llama_get_logits_ith(lctx, i);
+                                    ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+                                }
+                                return ret;
+                            };
+                            const ggml_type T = GGML_TYPE_TBQ3_0;
+                            llama_context_ptr lctx  = get_ctx_kv(model.get(), T, T, DEF, DEF);
+                            llama_context_ptr lctx2 = get_ctx_kv(model.get(), T, T, DEF, DEF);
+                            if (!lctx || !lctx2) {
+                                throw std::runtime_error("failed to create llama context");
+                            }
+                            decode_range(lctx.get(), tokens.data(), n_prefix, 0, 0, false);
+                            std::vector<uint8_t> state(llama_state_seq_get_size(lctx.get(), 0));
+                            if (llama_state_seq_get_data(lctx.get(), state.data(), state.size(), 0) != state.size()) {
+                                throw std::runtime_error("failed to save the sequence state");
+                            }
+                            const std::vector<float> logits_a = probe_logits(lctx.get());
+                            if (llama_state_seq_set_data(lctx2.get(), state.data(), state.size(), 0) != state.size()) {
+                                throw std::runtime_error("failed to restore the sequence state");
+                            }
+                            const double nmse_val = nmse(logits_a, probe_logits(lctx2.get()));
+                            detail = nmse_str(nmse_val);
+                            ok = nmse_val <= 1e-10;
+                        } catch (const std::exception & err) {
+                            ok = false;
+                            detail = err.what();
+                        }
+                        report(prefix + ", tbq3_0 state save/load", ok, detail);
+                    }
+
+                    if (arch == LLM_ARCH_BAILINGMOE3) {
+                        // unified cache with kv_rows fused gather-dequant on tbq3_0 (prefill + decode)
+                        {
+                            bool ok = true;
+                            std::string detail;
+                            try {
+                                llama_context_params cp = llama_context_default_params();
+                                cp.n_ctx           = 0;
+                                cp.n_threads       = 4;
+                                cp.n_threads_batch = 4;
+                                cp.n_ubatch        = 64;
+                                cp.n_seq_max       = 2;
+                                cp.kv_unified      = true;
+                                cp.type_k          = GGML_TYPE_TBQ3_0;
+                                cp.type_v          = GGML_TYPE_TBQ3_0;
+                                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+                                llama_context_ptr lctx_u;
+                                const std::string log = capture_log([&]() {
+                                    lctx_u.reset(llama_init_from_model(model.get(), cp));
+                                });
+                                if (!lctx_u) {
+                                    throw std::runtime_error("failed to create unified tbq3_0 context");
+                                }
+                                const bool has_kv_rows = log.find("Flash Attention over K/V rows enabled") != std::string::npos;
+                                const double nmse_val = nmse(logits_ref, get_logits_steps(model.get(), lctx_u.get(), tokens, n_prompt));
+                                detail = nmse_str(nmse_val) + (has_kv_rows ? ", kv_rows" : ", no kv_rows");
+                                ok = has_kv_rows && nmse_val <= 1.5e-1;
+                            } catch (const std::exception & err) {
+                                ok = false;
+                                detail = err.what();
+                            }
+                            report(prefix + ", tbq3_0 unified kv_rows", ok, detail);
+                        }
+
+                        // MLA quantized K implies quantized V (a view of K), so flash attention is required
+                        {
+                            bool failed = false;
+                            capture_log([&]() {
+                                failed = get_ctx_kv(model.get(), GGML_TYPE_TBQ3_0, F16, DEF, DEF, LLAMA_FLASH_ATTN_TYPE_DISABLED) == nullptr;
+                            });
+                            report(prefix + ", MLA quantized K without flash attention refused", failed, failed ? "refused" : "accepted");
+                        }
+
+                        // MLA K-shift on tbq3_0 with flash attention on both CPU and Metal:
+                        // decoding the prefix at [d, d+n) and shifting by -d must match [0, n) up to k_pe requantization
+                        {
+                            bool ok = true;
+                            std::string detail;
+                            try {
+                                const uint32_t  n_prefix = 40;
+                                const uint32_t  n_probe  = 8;
+                                const llama_pos d        = 64;
+                                const std::vector<llama_token> ktokens = get_tokens(n_prefix + n_probe, 128, seed);
+                                const std::vector<llama_token> prefix_tok(ktokens.begin(), ktokens.begin() + n_prefix);
+                                const std::vector<llama_token> probe_tok (ktokens.begin() + n_prefix, ktokens.end());
+                                const std::vector<std::vector<kv_shift_move>> steps_shift = { { { d, d + (llama_pos) n_prefix, -d } } };
+
+                                llama_context_ptr lctx = get_ctx_kv(model.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF);
+                                if (!lctx) {
+                                    throw std::runtime_error("failed to create llama context");
+                                }
+                                kq_capture cap;
+                                const std::vector<float> logits_a = get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, 0, {}, n_prefix);
+                                const std::vector<float> logits_b = get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, d, steps_shift, n_prefix);
+                                const double nmse_val = nmse(logits_a, logits_b);
+                                detail = nmse_str(nmse_val);
+                                ok = nmse_val <= 1e-2;
+                            } catch (const std::exception & err) {
+                                ok = false;
+                                detail = err.what();
+                            }
+                            report(prefix + ", tbq3_0 K-shift", ok, detail);
+                        }
+                        // MLA with kv_lora_rank not divisible by 32 (48 + 16 = 64 passes block-size check) must refuse TBQ
+                        {
+                            bool ok = false;
+                            std::string detail;
+                            try {
+                                gguf_context_ptr gguf_bad = get_gguf_ctx(arch, true);
+                                gguf_set_val_u32(gguf_bad.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_KV_LORA_RANK).c_str(),     48);
+                                gguf_set_val_u32(gguf_bad.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_KEY_LENGTH).c_str(),       64);
+                                gguf_set_val_u32(gguf_bad.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_KEY_LENGTH_MLA).c_str(),   64);
+                                gguf_set_val_u32(gguf_bad.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_DIMENSION_COUNT).c_str(),       16);
+                                const std::vector<uint32_t> secs = { 2, 3, 3, 0 };
+                                gguf_set_arr_data(gguf_bad.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_DIMENSION_SECTIONS).c_str(),
+                                        GGUF_TYPE_UINT32, secs.data(), secs.size());
+                                llama_model_ptr model_bad = get_model(gguf_bad.get(), nullptr, seed, stdev, devs);
+                                bool refused = false;
+                                const std::string log = capture_log([&]() {
+                                    refused = get_ctx_kv(model_bad.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF) == nullptr;
+                                });
+                                const bool named = log.find("needs the attention rotation") != std::string::npos;
+                                ok = refused && named;
+                                detail = refused ? (named ? "refused" : "refused without reason") : "accepted";
+                            } catch (const std::exception & err) {
+                                detail = err.what();
+                            }
+                            report(prefix + ", MLA kv_lora_rank=48 tbq3_0 refused", ok, detail);
+                        }
+                    }
+
+                    if (arch == LLM_ARCH_GLM5_NEXT) {
+                        // K-shift must leave the raw pooled indexer cache untouched while shifting MLA k_pe
+                        bool ok = true;
+                        std::string detail;
+                        try {
+                            const uint32_t  n_prefix = 40;
+                            const uint32_t  n_probe  = 8;
+                            const llama_pos d        = 64;
+                            const std::vector<llama_token> ktokens = get_tokens(n_prefix + n_probe, 128, seed);
+                            const std::vector<llama_token> prefix_tok(ktokens.begin(), ktokens.begin() + n_prefix);
+                            const std::vector<llama_token> probe_tok (ktokens.begin() + n_prefix, ktokens.end());
+                            const std::vector<std::vector<kv_shift_move>> steps_shift = { { { d, d + (llama_pos) n_prefix, -d } } };
+
+                            kq_capture cap;
+                            llama_context_ptr lctx = get_ctx_kv(model.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF, LLAMA_FLASH_ATTN_TYPE_AUTO, &cap);
+                            if (!lctx) {
+                                throw std::runtime_error("failed to create llama context");
+                            }
+                            const std::vector<float> logits_a = get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, 0, {}, n_prefix);
+                            const auto idx_a = filter_idx_scores(cap);
+                            const std::vector<float> logits_b = get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, d, steps_shift, n_prefix);
+                            const auto idx_b = filter_idx_scores(cap);
+                            const double nmse_val = nmse(logits_a, logits_b);
+                            const kq_diff idx_diff = compare_kq(idx_a, idx_b, 1e-4);
+                            detail = nmse_str(nmse_val) + ", idx " + nmse_str(idx_diff.worst);
+                            ok = nmse_val <= 1e-2 && idx_diff.worst <= 1e-4;
+                        } catch (const std::exception & err) {
+                            ok = false;
+                            detail = err.what();
+                        }
+                        report(prefix + ", tbq3_0 indexer K-shift", ok, detail);
+                    }
+
+                    // 96-wide indexer now uses 32-wide rotated TBQ; 80-wide indexer (not % 32) falls back to q8_0
+                    if (arch == LLM_ARCH_HY_V4_FLASH) {
+                        {
+                            bool ok = true;
+                            std::string detail;
+                            try {
+                                gguf_context_ptr gguf_96 = get_gguf_ctx(arch, true);
+                                gguf_set_val_u32(gguf_96.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 256);
+                                llama_model_ptr model_96 = get_model(gguf_96.get(), nullptr, seed, stdev, devs);
+
+                                kq_capture cap_f16;
+                                cap_f16.active = true;
+                                llama_context_ptr lctx_f16 = get_ctx_kv(model_96.get(), F16, F16, DEF, DEF, LLAMA_FLASH_ATTN_TYPE_AUTO, &cap_f16);
+                                if (!lctx_f16) {
+                                    throw std::runtime_error("failed to create the F16 context");
+                                }
+                                const std::vector<float> logits_96 = get_logits_steps(model_96.get(), lctx_f16.get(), tokens, n_prompt);
+
+                                kq_capture cap_tbq;
+                                cap_tbq.active = true;
+                                llama_context_ptr lctx_tbq;
+                                const std::string log = capture_log([&]() {
+                                    lctx_tbq = get_ctx_kv(model_96.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF, LLAMA_FLASH_ATTN_TYPE_AUTO, &cap_tbq);
+                                });
+                                if (!lctx_tbq) {
+                                    throw std::runtime_error("failed to create tbq3_0 context");
+                                }
+                                const bool warned    = log.find("indexer key cache cannot use") != std::string::npos;
+                                const bool has_rot32 = log.find("n_rot_k = 32, n_embd_head_k_all = 192") != std::string::npos;
+                                const double nmse_val = nmse(logits_96, get_logits_steps(model_96.get(), lctx_tbq.get(), tokens, n_prompt));
+                                const kq_diff idx_diff = compare_kq(filter_idx_scores(cap_f16), filter_idx_scores(cap_tbq), 3e-1);
+                                detail = nmse_str(nmse_val) + ", idx " + nmse_str(idx_diff.worst) + (has_rot32 ? ", n_rot=32" : ", missing n_rot=32");
+                                ok = !warned && has_rot32 && nmse_val <= 1.5e-1 && idx_diff.worst <= 3e-1;
+                            } catch (const std::exception & err) {
+                                ok = false;
+                                detail = err.what();
+                            }
+                            report(prefix + ", 96-wide indexer tbq3_0 rotated", ok, detail);
+                        }
+                        {
+                            bool ok = true;
+                            std::string detail;
+                            try {
+                                gguf_context_ptr gguf_80 = get_gguf_ctx(arch, true);
+                                gguf_set_val_u32(gguf_80.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 256);
+                                gguf_set_val_u32(gguf_80.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_KEY_LENGTH).c_str(), 80);
+                                llama_model_ptr model_80 = get_model(gguf_80.get(), nullptr, seed, stdev, devs);
+
+                                llama_context_ptr lctx_f16 = get_ctx_kv(model_80.get(), F16, F16, DEF, DEF);
+                                if (!lctx_f16) {
+                                    throw std::runtime_error("failed to create the F16 context");
+                                }
+                                const std::vector<float> logits_80 = get_logits_steps(model_80.get(), lctx_f16.get(), tokens, n_prompt);
+
+                                llama_context_ptr lctx_tbq;
+                                const std::string log = capture_log([&]() {
+                                    lctx_tbq = get_ctx_kv(model_80.get(), GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0, DEF, DEF);
+                                });
+                                if (!lctx_tbq) {
+                                    throw std::runtime_error("failed to create tbq3_0 context");
+                                }
+                                const bool warned = log.find("indexer key cache cannot use") != std::string::npos;
+                                const double nmse_val = nmse(logits_80, get_logits_steps(model_80.get(), lctx_tbq.get(), tokens, n_prompt));
+                                detail = nmse_str(nmse_val) + (warned ? ", warned" : ", no warning");
+                                ok = warned && nmse_val <= 1.5e-1;
+                            } catch (const std::exception & err) {
+                                ok = false;
+                                detail = err.what();
+                            }
+                            report(prefix + ", 80-wide indexer tbq3_0 fallback", ok, detail);
+                        }
+                    }
+                } catch (const std::exception & err) {
+                    report(prefix, false, err.what());
+                }
+            }
+        }
+
+        // K-shift of a rotated quantized K cache on a RoPE model with 128-wide heads (bailingmoe2), compared on the raw
+        // attention scores as in test_kv_shift (flash attention off, F16 V): decoding the prefix at [d, d+n) and shifting it
+        // by -d must give the scores of decoding it at [0, n), up to the requantization of K; a shift that misses the signs gives noise
+        if (run_kshift) {
+            const std::string prefix = std::string("bailingmoe2 (") + dev_name + ")";
+            try {
+                const uint32_t  n_prefix = 40;
+                const uint32_t  n_probe  = 8;
+                const llama_pos d        = 64;
+                const llama_pos gap      = 16;
+                const std::vector<llama_token> tokens = get_tokens(n_prefix + n_probe, 128, seed);
+                const std::vector<llama_token> prefix_tok(tokens.begin(), tokens.begin() + n_prefix);
+                const std::vector<llama_token> probe_tok (tokens.begin() + n_prefix, tokens.end());
+
+                const std::vector<std::vector<kv_shift_move>> steps_shift = { { { d, d + (llama_pos) n_prefix, -d } } };
+                // control: the second half of the prefix ends up gap positions too far; on q4_0, whose requantization error is
+                // small, the scores must move well past that error, which shows that they depend on the K positions at all
+                const std::vector<std::vector<kv_shift_move>> steps_ctrl  = { {
+                    { d,                          d + (llama_pos) n_prefix/2, -d       },
+                    { d + (llama_pos) n_prefix/2, d + (llama_pos) n_prefix,   -d + gap },
+                } };
+
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_BAILINGMOE2, true);
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+
+                struct shift_case {
+                    ggml_type type_k;
+                    double    kq_max; // the requantization error of K, as an NMSE of the scores
+                };
+                for (const shift_case & sc : { shift_case { GGML_TYPE_Q4_0, 6e-2 }, shift_case { GGML_TYPE_TBQ3_0, 2.5e-1 } }) {
+                    llama_context_params ctx_params = llama_context_default_params();
+                    ctx_params.n_ctx           = 0;
+                    ctx_params.n_threads       = 4;
+                    ctx_params.n_threads_batch = 4;
+                    ctx_params.type_k          = sc.type_k;
+                    ctx_params.type_v          = F16;
+                    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                    kq_capture cap;
+                    ctx_params.cb_eval           = kq_capture_cb;
+                    ctx_params.cb_eval_user_data = &cap;
+                    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                    if (!lctx) {
+                        throw std::runtime_error("failed to create llama context");
+                    }
+
+                    get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, 0, {}, n_prefix);
+                    const auto kq_ref = cap.data;
+                    get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, d, steps_shift, n_prefix);
+                    const kq_diff diff_shift = compare_kq(kq_ref, cap.data, sc.kq_max);
+                    get_logits_kv_shift(model.get(), lctx.get(), cap, prefix_tok, probe_tok, d, steps_ctrl, n_prefix + gap);
+                    const kq_diff diff_ctrl = compare_kq(kq_ref, cap.data, sc.kq_max);
+
+                    const bool sensitive = sc.type_k != GGML_TYPE_Q4_0 || diff_ctrl.worst > 4*diff_shift.worst;
+                    const bool ok = !kq_ref.empty() && diff_shift.first_bad.empty() && sensitive;
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "kq NMSE %.2e, max %.2e, control %.2e", diff_shift.worst, sc.kq_max, diff_ctrl.worst);
+                    report(prefix + ", " + ggml_type_name(sc.type_k) + " K-shift", ok, kq_ref.empty() ? "no kq captured" : buf);
+                }
+            } catch (const std::exception & err) {
+                report(prefix + ", K-shift", false, err.what());
+            }
+        }
+    }
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -6417,6 +7171,7 @@ int main(int argc, char ** argv) {
         ret = test_longhaul_flint(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_vocab_flint(arch_filter) != 0 ? 1 : ret;
         ret = test_state_kolibri1(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_kv_types(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_qwen4exp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_qwen4exp_mtp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_state_glm5_next(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;

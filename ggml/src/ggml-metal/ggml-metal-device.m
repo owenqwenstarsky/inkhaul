@@ -118,6 +118,9 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q5_0,         fa_q5_0)        \
     X(FA_Q5_1,         fa_q5_1)        \
     X(FA_Q8_0,         fa_q8_0)        \
+    X(FA_IQ4_NL,       fa_iq4_nl)      \
+    X(FA_TBQ3_0,       fa_tbq3_0)      \
+    X(FA_TBQ2_0,       fa_tbq2_0)      \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F16,      fa_vec_f16)     \
     X(FA_VEC_F32,      fa_vec_f32)     \
@@ -126,6 +129,9 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_VEC_Q5_0,     fa_vec_q5_0)    \
     X(FA_VEC_Q5_1,     fa_vec_q5_1)    \
     X(FA_VEC_Q8_0,     fa_vec_q8_0)    \
+    X(FA_VEC_IQ4_NL,   fa_vec_iq4_nl)  \
+    X(FA_VEC_TBQ3_0,   fa_vec_tbq3_0)  \
+    X(FA_VEC_TBQ2_0,   fa_vec_tbq2_0)  \
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
@@ -1709,7 +1715,9 @@ static bool ggml_metal_supports_mul_mat_op(
         bool mm_path) {
     if (!has_simdgroup_reduction ||
         op->src[0]->type == GGML_TYPE_F8_E4M3 ||
-        op->src[0]->type == GGML_TYPE_TQ1_0) {
+        op->src[0]->type == GGML_TYPE_TQ1_0 ||
+        op->src[0]->type == GGML_TYPE_TBQ3_0 ||
+        op->src[0]->type == GGML_TYPE_TBQ2_0) {
         return false;
     }
 
@@ -1923,9 +1931,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_indexed_bias(op)) {
-                return false;
-            }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
                 const struct ggml_tensor * kv_rows = op->src[5];
@@ -1940,23 +1945,27 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
 
                 // the non-vec kernels attend over a contiguous F16 copy of the referenced rows:
                 // - F16 K/V is gathered directly
-                // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
-                // - other types keep attending to the whole cache (dense mask)
+                // - quantized K/V is gathered and dequantized in one pass (kernel_flash_attn_ext_rows_<type>)
                 switch (op->src[1]->type) {
                     case GGML_TYPE_F16:
+                        if (op->src[2]->ne[0] % 4 != 0) {
+                            return false;
+                        }
+                        break;
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_TBQ3_0:
+                    case GGML_TYPE_TBQ2_0:
+                        if (op->src[1]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0) {
+                            return false;
+                        }
                         break;
                     default:
                         return false;
-                }
-
-                // the row gather copies F16 values in groups of 4
-                if (op->src[2]->ne[0] % 4 != 0) {
-                    return false;
                 }
             }
             // for new head sizes, add checks here
@@ -1996,6 +2005,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
+                    break;
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_TBQ3_0:
+                case GGML_TYPE_TBQ2_0:
                     break;
                 case GGML_TYPE_BF16:
                     if (!has_bfloat) {
@@ -2132,6 +2145,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                            case GGML_TYPE_Q5_0:
                            case GGML_TYPE_Q5_1:
                            case GGML_TYPE_IQ4_NL:
+                           case GGML_TYPE_TBQ3_0:
+                           case GGML_TYPE_TBQ2_0:
                            case GGML_TYPE_TQ2_0:
                            case GGML_TYPE_I32:
                                 return true;
@@ -2161,6 +2176,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_TBQ3_0:
+                    case GGML_TYPE_TBQ2_0:
                     case GGML_TYPE_TQ2_0:
                     case GGML_TYPE_NVFP4:
                         switch (op->type) {
@@ -2199,6 +2217,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_TBQ3_0:
+                    case GGML_TYPE_TBQ2_0:
                     case GGML_TYPE_TQ2_0:
                         return true;
                     default:

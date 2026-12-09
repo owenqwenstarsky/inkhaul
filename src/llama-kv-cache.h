@@ -157,6 +157,12 @@ public:
     // llama_kv_cache specific API
     //
 
+    // resolve TBQ indexer K cache type, falling back to q8_0/f16 when rotation is unavailable
+    static ggml_type resolve_indexer_type_k(
+            const llama_hparams & hparams_idx,
+            ggml_type type_k,
+            const layer_filter_cb & filter);
+
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
@@ -239,8 +245,8 @@ public:
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
 
-    std::vector<ggml_tensor *> get_k_rot() const;
-    std::vector<ggml_tensor *> get_v_rot() const;
+    std::vector<llama_rot> get_k_rot() const;
+    std::vector<llama_rot> get_v_rot() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -287,8 +293,13 @@ private:
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
-        ggml_tensor * k_rot = nullptr;
-        ggml_tensor * v_rot = nullptr;
+        llama_rot k_rot = {};
+        llama_rot v_rot = {};
+
+        uint32_t n_rot_k = 0;
+        uint32_t n_rot_v = 0;
+
+        bool shared = false;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -302,8 +313,13 @@ private:
     const bool is_indexer = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
+    // uniform rotation size across layers, or UINT32_MAX when layers differ
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
+
+    // TBQ caches add fixed random signs to the rotation
+    bool rot_sign_k = false;
+    bool rot_sign_v = false;
 
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
@@ -359,7 +375,7 @@ private:
                    ggml_context * ctx,
                     ggml_tensor * k,
                     ggml_tensor * shift,
-                    ggml_tensor * rot,
+                const llama_rot & rot,
                        uint32_t   il) const;
 
     ggml_cgraph * build_graph_shift(
@@ -455,8 +471,8 @@ public:
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
 
-    std::vector<ggml_tensor *> get_k_rot() const;
-    std::vector<ggml_tensor *> get_v_rot() const;
+    std::vector<llama_rot> get_k_rot() const;
+    std::vector<llama_rot> get_v_rot() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

@@ -597,6 +597,9 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // sliding-window K cache data type (GGML_TYPE_COUNT - same as cache_type_k)
+    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // sliding-window V cache data type (GGML_TYPE_COUNT - same as cache_type_v)
+
     size_t longhaul_cache_size = 512ull*1024*1024; // LongHaul: cache size in bytes for the experts kept on disk
     std::vector<size_t> longhaul_cache_sizes;      // LongHaul: cache size per device (llama_max_devices() entries, 0 = from longhaul_cache_size), empty if none set
 

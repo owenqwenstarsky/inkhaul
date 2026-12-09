@@ -260,7 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_TBQ3_0  = 44, // KV cache only: 3-bit codebook for rotated K/V
+        GGML_TYPE_TBQ2_0  = 45, // KV cache only: 2-bit codebook for rotated K/V
+        GGML_TYPE_COUNT   = 46,
     };
 
     // [TAG_GGML_PREC]
@@ -2297,7 +2299,7 @@ extern "C" {
     GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
 
     // Add table[indices[key, query], head, query] to the mask, in F32.
-    // Queries from all streams are flattened in stream order. Indices must be in [0, table->ne[0]).
+    // Queries from all streams are flattened in stream order. Indices for unmasked cells (mask != -inf) must be in [0, table->ne[0]).
     GGML_API void ggml_flash_attn_ext_add_indexed_bias(
             struct ggml_tensor * a,
             struct ggml_tensor * table,

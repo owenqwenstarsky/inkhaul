@@ -55,10 +55,12 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     // KV sharing applies to the MLA cache only, each indexer owns its keys
     std::iota(hparams_lid.kv_source_impl.begin(), hparams_lid.kv_source_impl.end(), 0);
 
+    const ggml_type type_k_lid = llama_kv_cache::resolve_indexer_type_k(hparams_lid, type_k, filter_lid);
+
     LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
     kv_lid = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_lid, type_k, type_v,
+            model, no_alloc, hparams_lid, type_k_lid, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
 }

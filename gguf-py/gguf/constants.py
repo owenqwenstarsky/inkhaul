@@ -1431,6 +1431,8 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    TBQ3_0  = 44
+    TBQ2_0  = 45
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -1574,6 +1576,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.TBQ3_0:  (32, 2 + 8 + 4),
+    GGMLQuantizationType.TBQ2_0:  (32, 2 + 8),
 }
 
 

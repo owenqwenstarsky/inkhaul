@@ -74,6 +74,57 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
     return res;
 }
 
+// attention rotation: a Hadamard matrix and, for TBQ caches only, fixed random +-1 signs
+struct llama_rot {
+    ggml_tensor * mat  = nullptr; // F32 [n, n]
+    ggml_tensor * sign = nullptr; // F32 [n], or null for a plain Hadamard rotation
+
+    explicit operator bool() const { return mat != nullptr; }
+};
+
+// x -> H*(s .* x) on each n-sized chunk of the rows
+static inline ggml_tensor * llama_rot_fwd(
+        ggml_context * ctx,
+        ggml_tensor * cur,
+        const llama_rot & rot) {
+    if (!rot.sign) {
+        return llama_mul_mat_hadamard(ctx, cur, rot.mat);
+    }
+
+    const auto n = rot.mat->ne[0];
+
+    ggml_tensor * res;
+
+    if (!ggml_is_contiguous(cur)) {
+        res = ggml_cont_2d(ctx, cur, n, ggml_nelements(cur)/n);
+    } else {
+        res = ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur)/n);
+    }
+    res = ggml_mul(ctx, res, rot.sign);
+    res = llama_mul_mat_hadamard(ctx, res, rot.mat);
+    res = ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+
+    return res;
+}
+
+// inverse of llama_rot_fwd: x -> s .* (H*x), as H*H = I and s*s = 1
+static inline ggml_tensor * llama_rot_inv(
+        ggml_context * ctx,
+        ggml_tensor * cur,
+        const llama_rot & rot) {
+    ggml_tensor * res = llama_mul_mat_hadamard(ctx, cur, rot.mat);
+
+    if (rot.sign) {
+        const auto n = rot.mat->ne[0];
+
+        res = ggml_reshape_2d(ctx, res, n, ggml_nelements(res)/n);
+        res = ggml_mul(ctx, res, rot.sign);
+        res = ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+    }
+
+    return res;
+}
+
 // Prefetch the host pages needed to gather these rows.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 

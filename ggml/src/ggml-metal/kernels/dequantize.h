@@ -738,6 +738,51 @@ void dequantize_iq4_nl_t4(device const block_iq4_nl * xb, short il, thread type4
     reg[3] = d * kvalues_iq4nl_f[q8[3]];
 }
 
+// il: values 16*il .. 16*il + 15
+template <typename type4x4>
+void dequantize_tbq3_0(device const block_tbq3_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    const uint32_t qh = xb->qh[2*il] | (xb->qh[2*il + 1] << 8);
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t q = xb->qs[4*il + i];
+        for (int j = 0; j < 4; ++j) {
+            const int l = ((q >> 2*j) & 3) | (((qh >> (4*i + j)) & 1) << 2);
+            reg[i][j] = (typename value_type<type4x4>::type) (d * kvalues_tbq3_f[l]);
+        }
+    }
+}
+
+// il: values 4*il .. 4*il + 3
+template <typename type4>
+void dequantize_tbq3_0_t4(device const block_tbq3_0 * xb, short il, thread type4 & reg) {
+    const float d = xb->d;
+    const uint8_t q  = xb->qs[il];
+    const uint8_t qh = xb->qh[il/2] >> 4*(il%2);
+    for (int j = 0; j < 4; ++j) {
+        reg[j] = d * kvalues_tbq3_f[((q >> 2*j) & 3) | (((qh >> j) & 1) << 2)];
+    }
+}
+
+template <typename type4x4>
+void dequantize_tbq2_0(device const block_tbq2_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t q = xb->qs[4*il + i];
+        for (int j = 0; j < 4; ++j) {
+            reg[i][j] = (typename value_type<type4x4>::type) (d * kvalues_tbq2_f[(q >> 2*j) & 3]);
+        }
+    }
+}
+
+template <typename type4>
+void dequantize_tbq2_0_t4(device const block_tbq2_0 * xb, short il, thread type4 & reg) {
+    const float d = xb->d;
+    const uint8_t q = xb->qs[il];
+    for (int j = 0; j < 4; ++j) {
+        reg[j] = d * kvalues_tbq2_f[(q >> 2*j) & 3];
+    }
+}
+
 template <typename type4x4>
 void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread type4x4 & reg) {
     // il is 0...15 for QK_K = 256 => index of block of 32 is il/2

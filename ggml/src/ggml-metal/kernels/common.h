@@ -41,6 +41,15 @@ constexpr constant static float kvalues_iq4nl_f[16] = {
     -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f, 1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f
 };
 
+// float copies of kvalues_tbq3 / kvalues_tbq2 in ggml-common.h
+constexpr constant static float kvalues_tbq3_f[8] = {
+    -127.f, -80.f, -45.f, -14.f, 14.f, 45.f, 80.f, 127.f
+};
+
+constexpr constant static float kvalues_tbq2_f[4] = {
+    -127.f, -37.f, 37.f, 127.f
+};
+
 // E2M1 values, shared by MXFP4 and NVFP4
 constexpr constant static float kvalues_mxfp4_f[16] = {
     0, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f
