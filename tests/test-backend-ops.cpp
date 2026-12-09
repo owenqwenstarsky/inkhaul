@@ -8701,6 +8701,49 @@ struct test_mul_mat_scale : public test_case {
     }
 };
 
+// the hyper-connection mix of qwen4exp for one token (see build_hc_mix): MUL_MAT (q8_0 hc_up) + RESHAPE + gated DSV4_HC_PRE
+struct test_mul_mat_hc_pre : public test_case {
+    const int64_t n_embd;
+    const int64_t n_hc;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_HC_PRE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4; // as test_mul_mat: the CPU quantizes src1 to q8_0
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_hc, n_lo, n_tokens);
+    }
+
+    test_mul_mat_hc_pre(int64_t n_embd = 64, int64_t n_hc = 4, int64_t n_lo = 128, int64_t n_tokens = 1)
+        : n_embd(n_embd), n_hc(n_hc), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd*n_hc);
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo, n_tokens);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*n_hc, n_tokens);
+        ggml_set_name(w,  "w");
+        ggml_set_name(lo, "lo");
+        ggml_set_name(x,  "x");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
+        ggml_tensor * out  = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, x,    n_embd, n_hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f/n_hc);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // the short conv of inkling2 with the store of its state (see convolve and build_conv_state_store):
 // CONCAT + VIEW + VIEW + CPY + SSM_CONV (+ RESHAPE + ADD of a residual)
 struct test_ssm_conv_state : public test_case {
@@ -14603,6 +14646,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_scale(64, 1, 256));
     test_cases.emplace_back(new test_mul_mat_scale(96, 3, 512));
+    test_cases.emplace_back(new test_mul_mat_hc_pre(2048, 4, 128));
+    test_cases.emplace_back(new test_mul_mat_hc_pre(  66, 4,  64)); // n_embd not a multiple of the channels of a threadgroup
+    test_cases.emplace_back(new test_mul_mat_hc_pre( 256, 2,  32));
+    test_cases.emplace_back(new test_mul_mat_hc_pre( 256, 8, 256));
+    test_cases.emplace_back(new test_mul_mat_hc_pre( 256, 4, 128, 3)); // not fused
     for (bool res : { false, true }) {
         test_cases.emplace_back(new test_ssm_conv_state(4, 256, 1, 1, res));
         test_cases.emplace_back(new test_ssm_conv_state(4, 256, 5, 2, res));

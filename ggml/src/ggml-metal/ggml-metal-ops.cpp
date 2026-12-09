@@ -3016,6 +3016,41 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
+// q8_0 mat-vec fused with the gated DSV4_HC_PRE that reads it, see GGML_METAL_FUSION_MUL_MAT_HC_PRE; returns 0 if not fused
+static int ggml_metal_op_mul_mat_hc_pre(ggml_metal_op_t ctx, int idx) {
+    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_HC_PRE);
+    if (n_fuse <= 1) {
+        return 0;
+    }
+
+    const ggml_tensor * op = ctx->node(idx);
+    const ggml_tensor * hc = ctx->node(idx + n_fuse - 1);
+
+    const int32_t n_embd = hc->ne[0];
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_hc_pre(ctx->lib, hc->src[0]->ne[1]);
+
+    ggml_metal_kargs_mul_mv_hc_pre args = {
+        /*.ne00   =*/ (int32_t) op->src[0]->ne[0],
+        /*.n_embd =*/ n_embd,
+        /*.nb01   =*/ op->src[0]->nb[1],
+        /*.scale  =*/ ggml_get_op_params_f32(hc, 0),
+    };
+
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hc->src[0]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hc),         4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n_embd + pipeline.nr0 - 1)/pipeline.nr0, 1, 1, 32, pipeline.nsg, 1);
+
+    return n_fuse;
+}
+
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -3035,6 +3070,12 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     // the q8_0 kernel multiplies the sums by the value of the MUL after this mat-mul when the table fuses it
     const int  n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_SCALE);
     const bool scaled = n_fuse > 1;
+
+    if (!scaled) {
+        if (const int n_fuse_hc = ggml_metal_op_mul_mat_hc_pre(ctx, idx)) {
+            return n_fuse_hc;
+        }
+    }
 
     const ggml_tensor * dst = scaled ? ctx->node(idx + 1) : op;
 

@@ -1505,6 +1505,13 @@ typedef struct {
 } ggml_metal_kargs_dsv4_hc_comb;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  n_embd;
+    uint64_t nb01;
+    float    scale;
+} ggml_metal_kargs_mul_mv_hc_pre;
+
+typedef struct {
     int32_t  n_embd;
     int32_t  n_tokens;
     uint64_t nb_x0;

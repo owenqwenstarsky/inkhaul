@@ -625,6 +625,78 @@ kernel void kernel_mul_mv_q8_0_f32_scaled(
     }
 }
 
+// q8_0 mat-vec + gated DSV4_HC_PRE for one token: simdgroup s computes the gates of NR0 channels of stream s
+// dst[c] = scale * sum_s x[s][c] * sigmoid(dot(w[s*n_embd + c], y))
+[[host_name("kernel_mul_mv_q8_0_hc_pre_f32")]]
+kernel void kernel_mul_mv_q8_0_hc_pre_f32(
+        constant ggml_metal_kargs_mul_mv_hc_pre & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * x,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort nsg  [[simdgroups_per_threadgroup]]) {
+    constexpr short NQ  = 8;
+    constexpr short NR0 = 4;
+
+    const int nb     = args.ne00/QK8_0;
+    const int n_embd = args.n_embd;
+    const int c0     = tgpig.x*NR0;
+
+    const short ix = tiisg/4;
+    const short il = tiisg%4;
+
+    device const float * yb = (device const float *) src1 + ix*QK8_0 + il*NQ;
+
+    float sumf[NR0] = { 0.0f };
+    float yl[NQ];
+
+    for (int ib = ix; ib < nb; ib += 8) {
+        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        FOR_UNROLL (short r = 0; r < NR0; ++r) {
+            const int c = min(c0 + r, n_embd - 1);
+            device const block_q8_0 * blk = (device const block_q8_0 *) (src0 + (uint64_t) (sgitg*n_embd + c)*args.nb01) + ib;
+            device const int8_t * qs = blk->qs + il*NQ;
+
+            float sumq = 0.0f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i]*yl[i];
+            }
+
+            sumf[r] += sumq*(float) blk->d;
+        }
+
+        yb += 8*QK8_0;
+    }
+
+    // [NR0][nsg] gated values
+    threadgroup float shmem[NR0*8];
+
+    device const float * xs = (device const float *) x + sgitg*n_embd;
+
+    FOR_UNROLL (short r = 0; r < NR0; ++r) {
+        const float g = simd_sum(sumf[r]);
+        if (tiisg == 0 && c0 + r < n_embd) {
+            shmem[r*8 + sgitg] = xs[c0 + r]/(1.0f + exp(-g));
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0 && tiisg < NR0 && c0 + tiisg < n_embd) {
+        float sum = 0.0f;
+        for (short s = 0; s < nsg; ++s) {
+            sum += shmem[tiisg*8 + s];
+        }
+        ((device float *) dst)[c0 + tiisg] = args.scale*sum;
+    }
+}
+
 // mat-vec kernel processing in chunks of float4
 // chpb - chunks per quantization block
 template<short r1ptg, typename q_t, short chpb, void (*deq_t4)(device const q_t *, short, thread float4 &) >
