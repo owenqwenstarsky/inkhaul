@@ -3051,6 +3051,163 @@ static int ggml_metal_op_mul_mat_hc_pre(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
+// the lossy LM head (GGML_METAL_LM_HEAD_SKETCH), for weights of at least this many rows
+static constexpr int64_t ggml_metal_lm_head_sketch_min_rows = 65536;
+
+static bool ggml_metal_op_mul_mat_sketch_shape(const ggml_tensor * op, const ggml_metal_device_props * props) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    return props->lm_head_sketch_topk > 0 &&
+        (src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0) &&
+        src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        src0->ne[0] % 256 == 0 && src0->ne[0] <= 256*GGML_METAL_LM_HEAD_SKETCH_MAX_BLKS &&
+        src0->ne[1] >= ggml_metal_lm_head_sketch_min_rows && src0->ne[1] <= INT32_MAX &&
+        src0->ne[2] == 1 && src0->ne[3] == 1;
+}
+
+// the scratch starts at the next multiple of 256 bytes after dst
+static size_t ggml_metal_op_mul_mat_sketch_scratch_offs(const ggml_tensor * op) {
+    return GGML_PAD(ggml_nbytes(op), 256);
+}
+
+size_t ggml_metal_op_mul_mat_extra(const ggml_tensor * op, const ggml_metal_device_props * props) {
+    if (!ggml_metal_op_mul_mat_sketch_shape(op, props)) {
+        return 0;
+    }
+
+    return ggml_metal_op_mul_mat_sketch_scratch_offs(op) - ggml_nbytes(op) + GGML_METAL_LM_HEAD_SKETCH_SCRATCH;
+}
+
+struct ggml_metal_lm_head_sketch_build_ctx {
+    ggml_metal_library_t lib;
+    ggml_type            type;
+    ggml_metal_buffer_id src0;
+
+    ggml_metal_kargs_lm_head_sketch args;
+};
+
+static void ggml_metal_lm_head_sketch_build(ggml_metal_encoder_t enc, ggml_metal_buffer_id sketch, void * user_data) {
+    const auto * bc = (const ggml_metal_lm_head_sketch_build_ctx *) user_data;
+
+    auto args = bc->args;
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_lm_head_sketch(bc->lib, "build", bc->type));
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bc->src0, 1);
+    ggml_metal_encoder_set_buffer  (enc, sketch,   2);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne01 + 3)/4, 1, 1, 32, 4, 1);
+}
+
+// scores every row of a large Q6_K/Q8_0 weight from a 1-bit sketch, then computes the rows of the top scores exactly;
+// the other rows keep their estimates, see kernels/lm_head_sketch.metal. returns false when the op is to be computed exactly
+static bool ggml_metal_op_mul_mat_sketch(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
+
+    if (!ggml_metal_op_mul_mat_sketch_shape(op, props)) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    if (ggml_nrows(src1) != 1 || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+
+    // only weights: the sketch sees the writes to their buffer, but not those of a graph
+    ggml_backend_buffer_t buf0 = src0->view_src ? src0->view_src->buffer : src0->buffer;
+    if (ggml_backend_buffer_get_usage(buf0) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+
+    // [header][1 bit per weight][fp16 scale per 256 weights]
+    const size_t scales_offs = GGML_PAD(GGML_METAL_LM_HEAD_SKETCH_HDR + ne01*(ne00/8), 256);
+    const size_t size        = GGML_PAD(scales_offs + ne01*(ne00/256)*sizeof(uint16_t), 256);
+
+    const int topk = props->lm_head_sketch_topk;
+
+    ggml_metal_lm_head_sketch_build_ctx bc = {
+        /*.lib  =*/ ctx->lib,
+        /*.type =*/ src0->type,
+        /*.src0 =*/ ggml_metal_get_buffer_id(src0),
+        /*.args =*/ {
+            /*.ne00        =*/ (int32_t) ne00,
+            /*.ne01        =*/ (int32_t) ne01,
+            /*.nb01        =*/ src0->nb[1],
+            /*.scales_offs =*/ scales_offs,
+            /*.topk        =*/ topk,
+            /*.k_max       =*/ std::min(GGML_METAL_LM_HEAD_SKETCH_MAX_K, topk + 1024),
+        },
+    };
+
+    const ggml_metal_buffer_id bid_sketch = ggml_metal_buffer_get_sketch((ggml_metal_buffer_t) buf0->context, src0, size, ggml_metal_lm_head_sketch_build, &bc);
+    if (bid_sketch.metal == nullptr) {
+        return false;
+    }
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    auto & args = bc.args;
+
+    const ggml_metal_buffer_id bid_src0 = bc.src0;
+    const ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(src1);
+    const ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+
+    ggml_metal_buffer_id bid_scratch = bid_dst;
+    bid_scratch.offs += ggml_metal_op_mul_mat_sketch_scratch_offs(op);
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_lm_head_sketch(lib, "prep", src0->type));
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_src1,    1);
+    ggml_metal_encoder_set_buffer  (enc, bid_sketch,  2);
+    ggml_metal_encoder_set_buffer  (enc, bid_scratch, 3);
+    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 32, 8, 1);
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_lm_head_sketch(lib, "score", src0->type));
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_sketch,  1);
+    ggml_metal_encoder_set_buffer  (enc, bid_scratch, 2);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,     3);
+    ggml_metal_encoder_dispatch_threadgroups(enc, GGML_METAL_MIN_THREADGROUPS, 1, 1, 32, 8, 1);
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_lm_head_sketch(lib, "cut", src0->type));
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_scratch, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_lm_head_sketch(lib, "collect", src0->type));
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,     1);
+    ggml_metal_encoder_set_buffer  (enc, bid_scratch, 2);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 255)/256, 1, 1, 256, 1, 1);
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_lm_head_sketch(lib, "refine", src0->type));
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_src0,    1);
+    ggml_metal_encoder_set_buffer  (enc, bid_src1,    2);
+    ggml_metal_encoder_set_buffer  (enc, bid_scratch, 3);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,     4);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.k_max + 3)/4, 1, 1, 32, 4, 1);
+
+    return true;
+}
+
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -3074,6 +3231,10 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     if (!scaled) {
         if (const int n_fuse_hc = ggml_metal_op_mul_mat_hc_pre(ctx, idx)) {
             return n_fuse_hc;
+        }
+
+        if (ggml_metal_op_mul_mat_sketch(ctx, idx)) {
+            return 1;
         }
     }
 

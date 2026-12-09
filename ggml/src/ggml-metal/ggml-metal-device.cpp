@@ -1365,6 +1365,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_hc_pre(gg
     return res;
 }
 
+// stage is build, prep, score, cut, collect or refine; build and refine are per weight type
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lm_head_sketch(ggml_metal_library_t lib, const char * stage, ggml_type type) {
+    const bool typed = strcmp(stage, "build") == 0 || strcmp(stage, "refine") == 0;
+
+    char name[256];
+    snprintf(name, 256, "kernel_lm_head_sketch_%s%s%s", stage, typed ? "_" : "", typed ? ggml_type_name(type) : "");
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
     char base[256];
     char name[256];

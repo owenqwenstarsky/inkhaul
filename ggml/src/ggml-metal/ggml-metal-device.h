@@ -145,6 +145,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool scaled);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_hc_pre     (ggml_metal_library_t lib, int n_hc);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lm_head_sketch    (ggml_metal_library_t lib, const char * stage, enum ggml_type type);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -329,6 +330,9 @@ struct ggml_metal_device_props {
     int gpu_family;
 
     int op_offload_min_batch_size;
+
+    // rows of the lossy LM head computed exactly, 0 when it is off (GGML_METAL_LM_HEAD_SKETCH, GGML_METAL_LM_HEAD_SKETCH_TOPK)
+    int lm_head_sketch_topk;
 };
 
 typedef struct ggml_metal_event * ggml_metal_event_t;
@@ -400,6 +404,15 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
 // Metal buffer based on the host memory pointer
 //
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
+
+// encodes the build of a sketch into enc
+typedef void (*ggml_metal_sketch_build_t)(ggml_metal_encoder_t enc, struct ggml_metal_buffer_id sketch, void * user_data);
+
+// a lossy sketch of size bytes of the weight t, kept with the buffer of t: built on the GPU on first use, and again
+// after a write to the buffer through these functions; the build sees a zeroed sketch and is waited for here
+// returns a nil id when the buffer holds the most sketches or the build fails
+struct ggml_metal_buffer_id ggml_metal_buffer_get_sketch(ggml_metal_buffer_t buf, const struct ggml_tensor * t, size_t size,
+        ggml_metal_sketch_build_t build, void * user_data);
 
 #ifdef __cplusplus
 }

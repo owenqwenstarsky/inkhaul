@@ -11,6 +11,7 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <os/lock.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -136,6 +137,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
     X(MUL_MM_TENSOR,   mul_mm_tensor)  \
+    X(LM_HEAD_SKETCH,  lm_head_sketch) \
     X(QUANTIZE,        quantize)       \
     X(SOFTMAX,         softmax)        \
     X(NORM,            norm)           \
@@ -1439,6 +1441,17 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 dev->props.op_offload_min_batch_size  = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
 
+                // the lossy LM head is opt-in
+                dev->props.lm_head_sketch_topk = 0;
+                if (getenv("GGML_METAL_LM_HEAD_SKETCH") != NULL && atoi(getenv("GGML_METAL_LM_HEAD_SKETCH")) != 0) {
+                    const char * val = getenv("GGML_METAL_LM_HEAD_SKETCH_TOPK");
+                    const int topk = val ? atoi(val) : GGML_METAL_LM_HEAD_SKETCH_MAX_TOPK;
+
+                    dev->props.lm_head_sketch_topk = MIN(MAX(topk, 128), GGML_METAL_LM_HEAD_SKETCH_MAX_TOPK);
+
+                    GGML_LOG_INFO("%s: lossy LM head enabled, %d rows computed exactly\n", __func__, dev->props.lm_head_sketch_topk);
+                }
+
                 dev->props.max_buffer_size            = dev->mtl_device.maxBufferLength;
                 dev->props.max_theadgroup_memory_size = dev->mtl_device.maxThreadgroupMemoryLength;
                 if (@available(macOS 10.12, iOS 16.0, *)) {
@@ -2262,6 +2275,16 @@ struct ggml_metal_buffer_wrapper {
     id<MTLBuffer> metal;
 };
 
+// a lossy sketch of a weight in the buffer, see ggml_metal_buffer_get_sketch
+struct ggml_metal_sketch {
+    const void  * data; // of the weight
+    size_t        size;
+    id<MTLBuffer> obj;  // private
+    bool          stale;
+};
+
+#define GGML_METAL_MAX_SKETCHES 4
+
 struct ggml_metal_buffer {
     void * all_data;
     size_t all_size;
@@ -2282,7 +2305,25 @@ struct ggml_metal_buffer {
 
     // pointers to global device
     ggml_metal_device_t dev;
+
+    // guards the sketches, held while one is built
+    os_unfair_lock sketch_lock;
+    atomic_int     n_sketches;
+    struct ggml_metal_sketch sketches[GGML_METAL_MAX_SKETCHES];
 };
+
+// a write to the buffer may change a sketched weight: rebuild the sketches at their next use
+static void ggml_metal_buffer_sketches_stale(ggml_metal_buffer_t buf) {
+    if (atomic_load_explicit(&buf->n_sketches, memory_order_relaxed) == 0) {
+        return;
+    }
+
+    os_unfair_lock_lock(&buf->sketch_lock);
+    for (int i = 0; i < atomic_load_explicit(&buf->n_sketches, memory_order_relaxed); i++) {
+        buf->sketches[i].stale = true;
+    }
+    os_unfair_lock_unlock(&buf->sketch_lock);
+}
 
 static void ggml_metal_log_allocated_size(id<MTLDevice> device, size_t size_aligned) {
 #ifndef GGML_METAL_NDEBUG
@@ -2542,6 +2583,10 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     @autoreleasepool {
+        for (int i = 0; i < atomic_load_explicit(&buf->n_sketches, memory_order_relaxed); i++) {
+            [buf->sketches[i].obj release];
+        }
+
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
         for (int i = 0; i < buf->n_buffers; i++) {
@@ -2567,6 +2612,8 @@ bool ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf) {
 }
 
 void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    ggml_metal_buffer_sketches_stale(buf);
+
     if (buf->is_shared) {
         memset((char *) tensor->data + offset, value, size);
         return;
@@ -2595,6 +2642,8 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 }
 
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_metal_buffer_sketches_stale(buf);
+
     if (buf->is_shared) {
         memcpy((char *) tensor->data + offset, data, size);
         return;
@@ -2719,6 +2768,8 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
 
 void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor * const * tensors, const void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    ggml_metal_buffer_sketches_stale(buf);
+
     if (buf->is_shared) {
         for (size_t i = 0; i < n_tensors; i++) {
             if (sizes[i] == 0) {
@@ -2833,6 +2884,8 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
 }
 
 bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    ggml_metal_buffer_sketches_stale(buf_dst);
+
     ggml_metal_buffer_t buf_src = (ggml_metal_buffer_t)src->buffer->context;
 
     const size_t size = ggml_nbytes(src);
@@ -2874,6 +2927,8 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
 }
 
 bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
+    ggml_metal_buffer_sketches_stale(buf_dst);
+
     if (n_tensors == 0) {
         return true;
     }
@@ -2942,6 +2997,8 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
 }
 
 void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
+    ggml_metal_buffer_sketches_stale(buf);
+
     if (buf->is_shared) {
         memset(buf->all_data, value, buf->all_size);
         return;
@@ -2986,6 +3043,71 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
     }
 
     GGML_LOG_ERROR("%s: error: tensor '%s' buffer is nil\n", __func__, t->name);
+
+    return res;
+}
+
+struct ggml_metal_buffer_id ggml_metal_buffer_get_sketch(ggml_metal_buffer_t buf, const struct ggml_tensor * t, size_t size,
+        ggml_metal_sketch_build_t build, void * user_data) {
+    struct ggml_metal_buffer_id res = { nil, 0 };
+
+    os_unfair_lock_lock(&buf->sketch_lock);
+
+    const int n = atomic_load_explicit(&buf->n_sketches, memory_order_relaxed);
+
+    struct ggml_metal_sketch * sk = NULL;
+    for (int i = 0; i < n; i++) {
+        if (buf->sketches[i].data == t->data && buf->sketches[i].size == size) {
+            sk = &buf->sketches[i];
+            break;
+        }
+    }
+
+    if (sk == NULL && n < GGML_METAL_MAX_SKETCHES) {
+        id<MTLBuffer> obj = [buf->dev->mtl_device newBufferWithLength:size options:MTLResourceStorageModePrivate];
+        if (obj != nil) {
+            sk = &buf->sketches[n];
+            *sk = (struct ggml_metal_sketch) { t->data, size, obj, true };
+
+            atomic_store_explicit(&buf->n_sketches, n + 1, memory_order_relaxed);
+
+            GGML_LOG_INFO("%s: lossy sketch of %s, %.2f MiB\n", __func__, t->name, size/1024.0/1024.0);
+        }
+    }
+
+    if (sk != NULL && sk->stale) {
+        @autoreleasepool {
+            // a queue of its own: the device queue may hold command buffers of the graph being encoded, which would wait for this one
+            id<MTLCommandQueue>  queue   = [buf->dev->mtl_device newCommandQueue];
+            id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+
+            id<MTLBlitCommandEncoder> blit = [cmd_buf blitCommandEncoder];
+            [blit fillBuffer:sk->obj range:NSMakeRange(0, size) value:0];
+            [blit endEncoding];
+
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd_buf, false);
+            build(enc, (struct ggml_metal_buffer_id) { sk->obj, 0 }, user_data);
+            ggml_metal_encoder_end_encoding(enc);
+            ggml_metal_encoder_free(enc);
+
+            [cmd_buf commit];
+            [cmd_buf waitUntilCompleted];
+
+            if (cmd_buf.status == MTLCommandBufferStatusCompleted) {
+                sk->stale = false;
+            } else {
+                GGML_LOG_ERROR("%s: failed to build the sketch of %s, status = %d\n", __func__, t->name, (int) cmd_buf.status);
+            }
+
+            [queue release];
+        }
+    }
+
+    if (sk != NULL && !sk->stale) {
+        res.metal = sk->obj;
+    }
+
+    os_unfair_lock_unlock(&buf->sketch_lock);
 
     return res;
 }
