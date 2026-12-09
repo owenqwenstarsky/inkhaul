@@ -19,6 +19,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -282,6 +283,7 @@ struct moe_cache_lru {
 
 // persistent threads for the disk reads of the cache misses, so that the SSD sees several reads at once
 // run(n_jobs, fn) calls fn(job, thread) for each job, on the calling thread (0) and the pool threads (1..n_threads - 1)
+// a background batch runs on the idle pool threads, a run() takes the threads when they finish their current job
 class moe_cache_io_pool {
 public:
     explicit moe_cache_io_pool(int n_threads) {
@@ -291,6 +293,8 @@ public:
     }
 
     ~moe_cache_io_pool() {
+        cancel_background();
+        wait_background();
         {
             std::lock_guard<std::mutex> lock(mtx);
             stop = true;
@@ -334,6 +338,44 @@ public:
         }
     }
 
+    // one pool thread calls prep(), which returns the number of jobs, then the idle pool threads call fn(job) for each job
+    // an exception stops the batch; the caller waits for the previous batch before it changes what prep and fn read
+    void start_background(std::function<size_t()> prep, std::function<void(size_t)> fn) {
+        wait_background();
+        if (threads.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            bg.prep    = std::move(prep);
+            bg.fn      = std::move(fn);
+            bg.n_jobs  = 0;
+            bg.next    = 0;
+            bg.pending = true;
+            bg.ready.store(false, std::memory_order_relaxed);
+            bg.cancel.store(false, std::memory_order_relaxed);
+        }
+        cv_start.notify_one();
+    }
+
+    // no new background job starts after this
+    void cancel_background() {
+        bg.cancel.store(true, std::memory_order_relaxed);
+    }
+
+    // waits for the background jobs in progress, a batch whose prep() has not started is dropped
+    void wait_background() {
+        std::unique_lock<std::mutex> lock(mtx);
+        bg.pending = false;
+        cv_bg_done.wait(lock, [&] { return bg.n_busy == 0; });
+        bg.n_jobs = 0;
+    }
+
+    // prep() of the last batch has returned, what it wrote is visible
+    bool background_ready() const {
+        return bg.ready.load(std::memory_order_acquire);
+    }
+
 private:
     void work(int id) {
         for (size_t j = next.fetch_add(1); j < n_jobs; j = next.fetch_add(1)) {
@@ -349,20 +391,69 @@ private:
         }
     }
 
+    void work_background() {
+        while (!bg.cancel.load(std::memory_order_relaxed)) {
+            const size_t j = bg.next.fetch_add(1);
+            if (j >= bg.n_jobs) {
+                break;
+            }
+            try {
+                bg.fn(j);
+            } catch (...) {
+                bg.cancel.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // called with mtx held
+    bool background_has_work() const {
+        return bg.pending || (!bg.cancel.load(std::memory_order_relaxed) && bg.next < bg.n_jobs);
+    }
+
     void worker(int id) {
         uint64_t seen = 0;
         std::unique_lock<std::mutex> lock(mtx);
         while (true) {
-            cv_start.wait(lock, [&] { return stop || gen != seen; });
+            cv_start.wait(lock, [&] { return stop || gen != seen || background_has_work(); });
             if (stop) {
                 return;
             }
-            seen = gen;
+            if (gen != seen) {
+                seen = gen;
+                lock.unlock();
+                work(id);
+                lock.lock();
+                if (--n_busy == 0) {
+                    cv_done.notify_one();
+                }
+                continue;
+            }
+            bg.n_busy++;
+            if (bg.pending) {
+                bg.pending = false;
+                lock.unlock();
+                size_t n = 0;
+                if (!bg.cancel.load(std::memory_order_relaxed)) {
+                    try {
+                        n = bg.prep();
+                    } catch (...) {
+                        n = 0;
+                    }
+                }
+                lock.lock();
+                bg.n_jobs = n;
+                if (n > 0) {
+                    bg.ready.store(true, std::memory_order_release);
+                }
+                if (n > 1) {
+                    cv_start.notify_all();
+                }
+            }
             lock.unlock();
-            work(id);
+            work_background();
             lock.lock();
-            if (--n_busy == 0) {
-                cv_done.notify_one();
+            if (--bg.n_busy == 0) {
+                cv_bg_done.notify_all();
             }
         }
     }
@@ -371,6 +462,7 @@ private:
     std::mutex               mtx;
     std::condition_variable  cv_start;
     std::condition_variable  cv_done;
+    std::condition_variable  cv_bg_done;
 
     // the current run, set under mtx before the threads start
     const std::function<void(size_t, int)> * job_fn = nullptr;
@@ -380,6 +472,109 @@ private:
     uint64_t            gen    = 0;
     int                 n_busy = 0;
     bool                stop   = false;
+
+    // the background batch, set under mtx
+    struct {
+        std::function<size_t()>     prep;
+        std::function<void(size_t)> fn;
+        size_t              n_jobs  = 0;
+        std::atomic<size_t> next    = 0;
+        bool                pending = false; // prep() not started yet
+        int                 n_busy  = 0;
+        std::atomic<bool>   ready   = false;
+        std::atomic<bool>   cancel  = false;
+    } bg;
+};
+
+// int8 copy of the router of a layer, to guess on the CPU which experts the layer selects before its router runs
+// the guess comes from the hidden state of an earlier layer, so an affine fit per expert (l = gamma*l_raw + b) corrects the drift
+// of its logits; fit() compares the last guess with the logits of the true input of the router
+struct moe_cache_router_q8 {
+    int64_t n_embd   = 0;
+    int32_t n_expert = 0;
+    std::vector<int8_t> w;     // [n_expert, n_embd]
+    std::vector<float>  scale; // [n_expert]
+    std::vector<float>  norm;  // [n_embd, hc] gamma of the hyper-connection norm in front of the router, empty if none
+
+    float              gamma = 0.5f;
+    std::vector<float> bias;  // [n_expert], empty before the first fit
+    std::vector<float> guess; // [n_expert] raw logits of the last guess, empty if there is none to fit
+
+    void init(const std::vector<float> & w_f32, int64_t ne0, int32_t ne1) {
+        n_embd   = ne0;
+        n_expert = ne1;
+        w.resize((size_t) n_expert*n_embd);
+        scale.resize(n_expert);
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const float * row = w_f32.data() + (size_t) e*n_embd;
+            scale[e] = quantize(row, w.data() + (size_t) e*n_embd, n_embd);
+        }
+    }
+
+    bool fitted() const { return !bias.empty(); }
+
+    // logits[e] = scale[e]*x_scale*dot(w[e], x_q8)
+    void score(const float * x, std::vector<int8_t> & x_q8, float * logits) const {
+        x_q8.resize(n_embd);
+        const float x_scale = quantize(x, x_q8.data(), n_embd);
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const int8_t * we = w.data() + (size_t) e*n_embd;
+            int32_t acc = 0;
+            for (int64_t j = 0; j < n_embd; ++j) {
+                acc += (int32_t) we[j]*(int32_t) x_q8[j];
+            }
+            logits[e] = (float) acc*scale[e]*x_scale;
+        }
+    }
+
+    // gamma is the slope of the true logits over the guessed ones, both gamma and the bias are moving averages
+    void fit(const float * x_true, std::vector<int8_t> & x_q8, std::vector<float> & logits) {
+        if ((int32_t) guess.size() != n_expert) {
+            return;
+        }
+        logits.resize(n_expert);
+        score(x_true, x_q8, logits.data());
+
+        double mean_g = 0.0;
+        double mean_t = 0.0;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            mean_g += guess[e];
+            mean_t += logits[e];
+        }
+        mean_g /= n_expert;
+        mean_t /= n_expert;
+        double cov = 0.0;
+        double var = 0.0;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            cov += (guess[e] - mean_g)*(logits[e] - mean_t);
+            var += (guess[e] - mean_g)*(guess[e] - mean_g);
+        }
+
+        const float alpha = 0.12f;
+        const float slope = var > 1e-6 ? std::clamp((float) (cov/var), 0.1f, 1.5f) : 0.5f;
+        const bool  first = !fitted();
+        gamma = first ? slope : (1.0f - alpha)*gamma + alpha*slope;
+        bias.resize(n_expert);
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const float b = logits[e] - gamma*guess[e];
+            bias[e] = first ? b : (1.0f - alpha)*bias[e] + alpha*b;
+        }
+        guess.clear();
+    }
+
+    // symmetric int8 with one scale, returns the scale
+    static float quantize(const float * x, int8_t * q, int64_t n) {
+        float amax = 0.0f;
+        for (int64_t j = 0; j < n; ++j) {
+            amax = std::max(amax, std::fabs(x[j]));
+        }
+        const float d  = amax/127.0f;
+        const float id = d > 0.0f ? 1.0f/d : 0.0f;
+        for (int64_t j = 0; j < n; ++j) {
+            q[j] = (int8_t) std::clamp((int) std::lround(x[j]*id), -127, 127);
+        }
+        return d;
+    }
 };
 
 // gate, up, down or gate_up, down
@@ -413,6 +608,7 @@ struct llama_moe_cache::impl {
         size_t  misses  = 0;
         size_t  bytes   = 0;
         size_t  bytes_server = 0; // read by RPC servers from their copies of the model files
+        size_t  bytes_pf = 0;     // of the local reads, done ahead by the prefetch
         int64_t read_us = 0;      // of the local reads
         size_t  n_used  = 0;      // selected experts (with repeats) that the device computed
     };
@@ -482,6 +678,59 @@ struct llama_moe_cache::impl {
         size_t              offs_src;
         size_t              offs_dst;
         size_t              size;
+        int32_t             item = -1; // prefetch item of a guessed expert, see read_into_bank()
+    };
+
+    // LLAMA_LONGHAUL_PREFETCH: while the device computes, guess the experts of the next layer and read the ones that the cache
+    // does not hold into host memory, see start_prefetch(); a wrong guess costs a read, the cache does not change
+    static constexpr int pf_max_experts  = 8; // the most experts read ahead
+    static constexpr int pf_auto_experts = 3; // the most experts read ahead by default
+
+    // an item is one expert tensor of a guessed expert, the background reads it unless copy() takes it first
+    enum pf_item_state : uint8_t {
+        PF_FREE,
+        PF_READING, // by the background
+        PF_DONE,    // by the background
+        PF_TAKEN,   // by copy()
+    };
+
+    struct pf_job {
+        const ggml_tensor * w;
+        size_t              offs_src;
+        size_t              size;
+        size_t              offs_mem;
+        int32_t             item;
+    };
+
+    struct prefetch {
+        int   max_experts = -1;  // -1: pf_auto_experts or fewer, 0: off
+        float margin      = 0.0f;
+        bool  margin_set  = false;
+
+        std::vector<moe_cache_router_q8> routers; // [n_layer], made on first use
+
+        std::vector<uint8_t> mem; // [max_experts][stride], the tensors of an expert in the order of layer::experts
+        size_t  stride    = 0;
+        int32_t n_tensors = 0;    // the most expert tensors of a layer
+        std::unique_ptr<std::atomic<uint8_t>[]> state; // [pf_max_experts][n_tensors] pf_item_state
+
+        // set by start_prefetch(), then read by the background
+        int32_t layer = -1;          // the layer of the guess, -1 if none
+        std::vector<float>   res;    // [n_embd, hc, n_tokens] input of the guess
+        std::vector<float>   cur;    // [n_embd] true input of the router of the layer to fit
+        std::vector<uint8_t> cached; // [n_expert] of the next layer
+
+        // set by the background, read by copy() once background_ready()
+        int32_t n = 0;
+        int32_t expert[pf_max_experts];
+        std::vector<size_t> offs; // [n_tensors] in an expert of mem
+        std::vector<pf_job> jobs;
+
+        // scratch of the background
+        std::vector<float>   vec;
+        std::vector<float>   logits;
+        std::vector<int8_t>  x_q8;
+        std::vector<std::pair<float, int32_t>> scores;
     };
 
     const llama_model & model;
@@ -516,12 +765,14 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids_dev; // the ones of one device
     std::vector<moe_cache_lru::fill> fills;
     std::vector<read_job> jobs;
+    std::vector<read_job> jobs_pf; // of the guessed experts
     std::vector<uint8_t *> staging; // [n_io_threads]
     size_t staging_thread_size = 0;
     ggml_backend_buffer_ptr staging_buf; // pinned memory of the device if it has a host buffer type (CUDA)
     std::vector<uint8_t> staging_mem;   // else plain memory (Metal)
     std::unique_ptr<moe_cache_io_pool> io_pool;
     std::mutex set_mtx; // the uploads to the banks, the backends do not promise concurrent set_tensor
+    prefetch pf;
 
     decltype(ggml_backend_rpc_dev_set_tensors_from_file) * rpc_set_from_file = nullptr;
     std::vector<ggml_backend_rpc_file_read> server_reads;
@@ -941,6 +1192,19 @@ struct llama_moe_cache::impl {
             }
             io_pool = std::make_unique<moe_cache_io_pool>(n_io_threads);
 
+            // LLAMA_LONGHAUL_PREFETCH: the most experts read ahead per layer, 0 is off
+            // LLAMA_LONGHAUL_PREFETCH_MARGIN: a guess must beat the first expert not selected by this much (in router logits)
+            if (const char * env = getenv("LLAMA_LONGHAUL_PREFETCH"); env != nullptr && *env != '\0') {
+                pf.max_experts = std::clamp(atoi(env), 0, pf_max_experts);
+            }
+            if (const char * env = getenv("LLAMA_LONGHAUL_PREFETCH_MARGIN"); env != nullptr && *env != '\0') {
+                pf.margin     = (float) atof(env);
+                pf.margin_set = true;
+            }
+            if (pf.max_experts != 0) {
+                pf.routers.resize(layers.size());
+            }
+
             // pinned memory makes the uploads to a discrete GPU faster, the buffers are shared by all devices
             staging_thread_size = GGML_PAD(std::max(staging_size, max_expert_size), 64);
             uint8_t * base = nullptr;
@@ -1138,10 +1402,304 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        stop_prefetch();
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
         }
+    }
+
+    void stop_prefetch() {
+        if (io_pool) {
+            io_pool->cancel_background();
+            io_pool->wait_background();
+        }
+        pf.layer = -1;
+        pf.n     = 0;
+    }
+
+    // a node of the graph writes the data of t, so it is not computed yet when the split starts
+    static bool written_in(ggml_cgraph * graph, const ggml_tensor * t) {
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (!ggml_is_view(node) && (node == base || node->view_src == base)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // src[1] of the first node of type op with src[1] of shape [ne0, ne1, ne2] that an earlier split computed, nullptr if none
+    static const ggml_tensor * find_input(ggml_cgraph * graph, ggml_op op, int64_t ne0, int64_t ne1, int64_t ne2) {
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            const ggml_tensor * x = node->src[1];
+            if (node->op == op && x != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+                x->ne[0] == ne0 && x->ne[1] == ne1 && x->ne[2] == ne2 && x->ne[3] == 1 && !written_in(graph, x)) {
+                return x;
+            }
+        }
+        return nullptr;
+    }
+
+    // called by the first part of layer il once its experts are in the cache (split still waiting, see can_gate)
+    // the guess for layer il + 1: the router of il + 1 on the input of the experts of il, or with hyper-connections on the
+    // residual streams of il, normed with the gamma of il + 1; the fit of the guess for il uses the input of its experts
+    void start_prefetch(int32_t il, ggml_cgraph * graph) {
+        const int64_t n_tokens = ids_n_tokens;
+        if (pf.max_experts == 0 || split_expert || !io_pool || io_pool->n_threads() <= 1 || n_tokens < 1 || n_tokens > 8) {
+            return;
+        }
+        io_pool->wait_background();
+
+        int32_t il_fit = -1;
+        if (n_tokens == 1 && !pf.routers[il].guess.empty()) {
+            if (const ggml_tensor * x = find_input(graph, GGML_OP_MUL_MAT_ID, pf.routers[il].n_embd, 1, 1)) {
+                pf.cur.resize(ggml_nelements(x));
+                ggml_backend_tensor_get(x, pf.cur.data(), 0, ggml_nbytes(x));
+                il_fit = il;
+            }
+        }
+
+        int64_t hc = 1;
+        const int32_t il_next = guess_input(il + 1, n_tokens, graph, hc);
+        if (il_next < 0 && il_fit < 0) {
+            return;
+        }
+
+        int32_t n_max  = 0;
+        float   margin = 0.0f;
+        if (il_next >= 0) {
+            const layer  & nl = layers[il_next];
+            const group  & ng = groups[nl.parts[0].ig];
+            const device & nd = devices[ng.id];
+            const moe_cache_router_q8 & rq = pf.routers[il_next];
+
+            // fewer guesses before the first fit when the cache holds more of the experts
+            const double frac = ng.n_owners > 0 && nd.n_owned > 0 ? (double) ng.n_slots/((double) ng.n_owners*nd.n_owned) : 0.0;
+            n_max  = pf.max_experts > 0 ? pf.max_experts : (rq.fitted() || frac < 0.10) ? pf_auto_experts : 2;
+            margin = pf.margin_set ? pf.margin : rq.fitted() ? 0.02f : 0.10f;
+
+            const int32_t * slots = ng.lru.slot_map[nl.owner];
+            pf.cached.resize(ng.lru.n_expert);
+            for (int32_t e = 0; e < ng.lru.n_expert; ++e) {
+                pf.cached[e] = slots[e] < ng.lru.n_slots;
+            }
+        }
+
+        pf.layer = il_next;
+        pf.n     = 0; // a batch canceled before its prep() keeps it
+        io_pool->start_background(
+            [this, il_fit, il_next, hc, n_tokens, n_max, margin] { return guess_experts(il_fit, il_next, hc, n_tokens, n_max, margin); },
+            [this](size_t j) { read_prefetch(j); });
+    }
+
+    // checks that layer il can be guessed, makes its router copy and reads the input of the guess into pf.res; il or -1
+    // hc: the number of residual streams in the input, 1 if it is the input of the experts
+    int32_t guess_input(int32_t il, int64_t n_tokens, ggml_cgraph * graph, int64_t & hc) {
+        if (il >= (int32_t) layers.size() || layers[il].parts.empty() || !devices[groups[layers[il].parts[0].ig].id].gate_safe) {
+            return -1;
+        }
+        const llama_layer & ml = model.layers[il];
+        const ggml_tensor * w_router = ml.ffn_gate_inp;
+        const int32_t n_expert = groups[layers[il].parts[0].ig].lru.n_expert;
+        if (w_router == nullptr || w_router->data == nullptr || w_router->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_router) || w_router->ne[0] <= 0 || w_router->ne[1] != n_expert) {
+            return -1;
+        }
+        const int64_t n_embd = w_router->ne[0];
+
+        moe_cache_router_q8 & rq = pf.routers[il];
+        if (rq.w.empty()) {
+            std::vector<float> tmp(ggml_nelements(w_router));
+            ggml_backend_tensor_get(w_router, tmp.data(), 0, ggml_nbytes(w_router));
+            rq.init(tmp, n_embd, n_expert);
+
+            const ggml_tensor * w_norm = ml.hc_ffn_norm;
+            if (w_norm != nullptr && w_norm->data != nullptr && w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm) && w_norm->ne[0] == n_embd && w_norm->ne[1] > 1) {
+                rq.norm.resize(ggml_nelements(w_norm));
+                ggml_backend_tensor_get(w_norm, rq.norm.data(), 0, ggml_nbytes(w_norm));
+            }
+        }
+
+        const ggml_tensor * x = nullptr;
+        hc = 1;
+        if (!rq.norm.empty()) {
+            x = find_input(graph, GGML_OP_DSV4_HC_POST, n_embd, (int64_t) rq.norm.size()/n_embd, n_tokens);
+            hc = x != nullptr ? x->ne[1] : 1;
+        }
+        if (x == nullptr) {
+            x = find_input(graph, GGML_OP_MUL_MAT_ID, n_embd, 1, n_tokens);
+        }
+        if (x == nullptr || !alloc_prefetch()) {
+            return -1;
+        }
+        pf.res.resize(ggml_nelements(x));
+        ggml_backend_tensor_get(x, pf.res.data(), 0, ggml_nbytes(x));
+        return il;
+    }
+
+    bool alloc_prefetch() {
+        if (!pf.mem.empty()) {
+            return true;
+        }
+        size_t stride = 0;
+        for (const layer & l : layers) {
+            size_t size = 0;
+            for (const ggml_tensor * w : l.experts) {
+                size += w->nb[2];
+            }
+            stride = std::max(stride, size);
+            pf.n_tensors = std::max(pf.n_tensors, (int32_t) l.experts.size());
+        }
+        if (stride == 0) {
+            return false;
+        }
+        pf.stride = GGML_PAD(stride, 64);
+        pf.mem.resize(pf.stride*(pf.max_experts > 0 ? pf.max_experts : pf_auto_experts));
+        pf.state.reset(new std::atomic<uint8_t>[pf_max_experts*pf.n_tensors]);
+        pf.offs.resize(pf.n_tensors);
+        return true;
+    }
+
+    // background: fit the last guess for il_fit, then guess up to n_max experts of il_next that are not cached, returns the reads
+    size_t guess_experts(int32_t il_fit, int32_t il_next, int64_t hc, int64_t n_tokens, int32_t n_max, float margin) {
+        pf.n = 0;
+        pf.jobs.clear();
+        if (il_fit >= 0) {
+            pf.routers[il_fit].fit(pf.cur.data(), pf.x_q8, pf.logits);
+        }
+        if (il_next < 0) {
+            return 0;
+        }
+
+        moe_cache_router_q8 & rq = pf.routers[il_next];
+        const int64_t n_embd = rq.n_embd;
+        const int32_t n_exp  = rq.n_expert;
+        const int32_t k_top  = std::min(n_exp, n_expert_used);
+        const int32_t k_sort = std::min(n_exp, k_top + 1);
+        const float   eps    = model.hparams.f_norm_rms_eps;
+
+        pf.vec.resize(n_embd);
+        pf.logits.resize(n_exp);
+        pf.scores.resize(n_exp);
+
+        for (int64_t t = 0; t < n_tokens && pf.n < n_max; ++t) {
+            const float * x = pf.res.data() + t*hc*n_embd;
+            if (hc > 1) {
+                // mean over the streams of rms_norm(x_s)*gamma_s
+                std::fill(pf.vec.begin(), pf.vec.end(), 0.0f);
+                for (int64_t is = 0; is < hc; ++is) {
+                    const float * xs = x + is*n_embd;
+                    const float * ws = rq.norm.data() + is*n_embd;
+                    float sum = 0.0f;
+                    for (int64_t j = 0; j < n_embd; ++j) {
+                        sum += xs[j]*xs[j];
+                    }
+                    const float f = 1.0f/(hc*std::sqrt(sum/n_embd + eps));
+                    for (int64_t j = 0; j < n_embd; ++j) {
+                        pf.vec[j] += xs[j]*f*ws[j];
+                    }
+                }
+                x = pf.vec.data();
+            }
+
+            rq.score(x, pf.x_q8, pf.logits.data());
+            if (n_tokens == 1) {
+                rq.guess = pf.logits;
+            }
+            for (int32_t e = 0; e < n_exp; ++e) {
+                pf.scores[e] = { rq.fitted() ? rq.gamma*pf.logits[e] + rq.bias[e] : pf.logits[e], e };
+            }
+            std::partial_sort(pf.scores.begin(), pf.scores.begin() + k_sort, pf.scores.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+
+            // a guess must beat the first expert not selected by the margin
+            const float cutoff = (k_sort > k_top ? pf.scores[k_top].first : -INFINITY) + margin;
+            for (int32_t p = 0; p < k_top && pf.n < n_max; ++p) {
+                if (margin > 0.0f && pf.scores[p].first < cutoff) {
+                    break;
+                }
+                const int32_t e = pf.scores[p].second;
+                if (!pf.cached[e] && std::find(pf.expert, pf.expert + pf.n, e) == pf.expert + pf.n) {
+                    pf.expert[pf.n++] = e;
+                }
+            }
+        }
+
+        const std::vector<ggml_tensor *> & experts = layers[il_next].experts;
+        size_t offs = 0;
+        for (size_t ie = 0; ie < experts.size(); ++ie) {
+            pf.offs[ie] = offs;
+            offs += experts[ie]->nb[2];
+        }
+        for (int32_t k = 0; k < pf.n; ++k) {
+            for (size_t ie = 0; ie < experts.size(); ++ie) {
+                const ggml_tensor * w = experts[ie];
+                const int32_t item = k*pf.n_tensors + (int32_t) ie;
+                pf.state[item].store(PF_FREE, std::memory_order_relaxed);
+                pf.jobs.push_back({ w, pf.expert[k]*w->nb[2], w->nb[2], k*pf.stride + pf.offs[ie], item });
+            }
+        }
+        return pf.jobs.size();
+    }
+
+    // background: one read, unless copy() took the item
+    void read_prefetch(size_t j) {
+        const pf_job & job = pf.jobs[j];
+        std::atomic<uint8_t> & st = pf.state[job.item];
+        uint8_t cur = PF_FREE;
+        if (!st.compare_exchange_strong(cur, PF_READING)) {
+            return;
+        }
+        try {
+            model.longhaul_read(job.w, pf.mem.data() + job.offs_mem, job.offs_src, job.size);
+        } catch (...) {
+            st.store(PF_FREE); // copy() reads it
+            throw;
+        }
+        st.store(PF_DONE, std::memory_order_release);
+    }
+
+    // the slot of a guessed expert in pf, -1 if not guessed
+    int32_t find_prefetch(int32_t expert) const {
+        const int32_t * end = pf.expert + pf.n;
+        const int32_t * it  = std::find(pf.expert, end, expert);
+        return it == end ? -1 : (int32_t) (it - pf.expert);
+    }
+
+    // reads a job into its bank, directly if the bank is host memory, else through the staging buffer of the thread
+    // returns the bytes taken from the prefetch
+    size_t read_into_bank(const read_job & job, bool direct, int thread) {
+        const uint8_t * src = nullptr;
+        if (job.item >= 0) {
+            std::atomic<uint8_t> & st = pf.state[job.item];
+            while (true) {
+                uint8_t cur = PF_FREE;
+                if (st.compare_exchange_strong(cur, PF_TAKEN)) {
+                    break;
+                }
+                if (cur == PF_DONE) {
+                    src = pf.mem.data() + (job.item/pf.n_tensors)*pf.stride + pf.offs[job.item % pf.n_tensors];
+                    break;
+                }
+                std::this_thread::yield(); // PF_READING
+            }
+        }
+        if (direct) {
+            uint8_t * dst = (uint8_t *) job.bank->data + job.offs_dst;
+            if (src != nullptr) {
+                memcpy(dst, src, job.size);
+            } else {
+                model.longhaul_read(job.w, dst, job.offs_src, job.size);
+            }
+        } else {
+            if (src == nullptr) {
+                model.longhaul_read(job.w, staging[thread], job.offs_src, job.size);
+            }
+            std::lock_guard<std::mutex> lock(set_mtx);
+            ggml_backend_tensor_set(job.bank, src != nullptr ? src : staging[thread], job.offs_dst, job.size);
+        }
+        return src != nullptr ? job.size : 0;
     }
 
     // the parts of layer il for n_tokens tokens, nullptr if the layer is not cached
@@ -1317,42 +1875,60 @@ struct llama_moe_cache::impl {
             ggml_backend_synchronize(d.backend);
         }
 
-        // read the missing experts from the model files, consecutive experts going to consecutive slots are read together
+        // the background reads of the guessed experts of this layer: no new ones, the done ones are used, the others are read here
         const int64_t t_start_us = ggml_time_us();
+        io_pool->cancel_background();
+        const bool use_pf = pf.layer == il && io_pool->background_ready() && pf.n > 0;
+
+        // read the missing experts from the model files, consecutive experts going to consecutive slots are read together
+        // the guessed experts come last, so that their background reads in progress can finish
         size_t bytes = 0;
         jobs.clear();
+        jobs_pf.clear();
         for (size_t ie = 0; ie < l.experts.size(); ++ie) {
             const ggml_tensor * w    = l.experts[ie];
             ggml_tensor       * bank = g.banks[ie];
             const size_t expert_size = w->nb[2];
             const size_t max_run     = std::max<size_t>(1, staging_thread_size/expert_size);
+            auto guessed = [&](int32_t expert) { return use_pf ? find_prefetch(expert) : -1; };
             for (size_t i = 0; i < fills.size();) {
+                const size_t offs_src = fills[i].expert*expert_size;
+                const size_t offs_dst = fills[i].slot*expert_size;
+                if (const int32_t k = guessed(fills[i].expert); k >= 0) {
+                    jobs_pf.push_back({ w, bank, offs_src, offs_dst, expert_size, k*pf.n_tensors + (int32_t) ie });
+                    bytes += expert_size;
+                    i++;
+                    continue;
+                }
                 size_t n = 1;
-                while (i + n < fills.size() && n < max_run && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                while (i + n < fills.size() && n < max_run && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n &&
+                        guessed(fills[i + n].expert) < 0) {
                     n++;
                 }
-                jobs.push_back({ w, bank, fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size });
+                jobs.push_back({ w, bank, offs_src, offs_dst, n*expert_size });
                 bytes += n*expert_size;
                 i += n;
             }
         }
+        jobs.insert(jobs.end(), jobs_pf.begin(), jobs_pf.end());
+        std::atomic<size_t> bytes_pf = 0;
         io_pool->run(jobs.size(), [&](size_t j, int thread) {
-            const read_job & job = jobs[j];
-            uint8_t * buf = staging[thread];
-            model.longhaul_read(job.w, buf, job.offs_src, job.size);
-            std::lock_guard<std::mutex> lock(set_mtx);
-            ggml_backend_tensor_set(job.bank, buf, job.offs_dst, job.size);
+            bytes_pf += read_into_bank(jobs[j], d.gate_safe, thread);
         });
+        pf.layer = -1;
 
         const int64_t t_read_us = ggml_time_us() - t_start_us;
-        st.bytes     += bytes;
-        st.read_us   += t_read_us;
-        d.st.bytes   += bytes;
-        d.st.read_us += t_read_us;
+        st.bytes        += bytes;
+        st.bytes_pf     += bytes_pf;
+        st.read_us      += t_read_us;
+        d.st.bytes      += bytes;
+        d.st.bytes_pf   += bytes_pf;
+        d.st.read_us    += t_read_us;
 
         // the first part synchronized the backend, the later parts can run while it computes
         if (ip == 0) {
             ggml_backend_tensor_set(dst, map, 0, ggml_nbytes(p.slot_map));
+            start_prefetch(il, graph);
         } else {
             // the next copy synchronizes the backend before it changes the slot map again
             ggml_backend_tensor_set_async(backend, dst, map, 0, ggml_nbytes(p.slot_map));
@@ -1392,6 +1968,12 @@ struct llama_moe_cache::impl {
     // last check, so that the share of the selections of each device gets closer to its target
     // never during a graph, so that all devices plan a layer with the same owners
     void begin_graph() {
+        // the graph may not be the next token of the last one
+        stop_prefetch();
+        for (moe_cache_router_q8 & rq : pf.routers) {
+            rq.guess.clear();
+        }
+
         if (!split_expert || !rebalance) {
             return;
         }
@@ -1440,8 +2022,10 @@ struct llama_moe_cache::impl {
             }
             const double mib       = st.bytes/1024.0/1024.0;
             const double mib_local = (st.bytes - st.bytes_server)/1024.0/1024.0;
-            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu, hit rate = %.2f%%, read = %.2f MiB, local %.2f MiB in %.2f s (%.1f MiB/s)\n",
-                name, st.hits, st.misses, 100.0*st.hits/n, mib, mib_local, st.read_us/1e6, st.read_us > 0 ? mib_local/(st.read_us/1e6) : 0.0);
+            const double mib_pf    = st.bytes_pf/1024.0/1024.0;
+            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu, hit rate = %.2f%%, read = %.2f MiB, local %.2f MiB in %.2f s (%.1f MiB/s)%s\n",
+                name, st.hits, st.misses, 100.0*st.hits/n, mib, mib_local, st.read_us/1e6, st.read_us > 0 ? mib_local/(st.read_us/1e6) : 0.0,
+                st.bytes_pf > 0 ? format(", read ahead %.2f MiB (%.1f%%)", mib_pf, 100.0*mib_pf/mib_local).c_str() : "");
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
@@ -1580,7 +2164,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         }
     }
     if (pimpl->buf_host) {
-        res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size + pimpl->staging_mem.size();
+        size_t size_pf = pimpl->pf.mem.size();
+        for (const auto & rq : pimpl->pf.routers) {
+            size_pf += rq.w.size() + (rq.scale.size() + rq.norm.size())*sizeof(float);
+        }
+        res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size + pimpl->staging_mem.size() + size_pf;
     }
     if (pimpl->staging_buf) {
         res[ggml_backend_buffer_get_type(pimpl->staging_buf.get())] += ggml_backend_buffer_get_size(pimpl->staging_buf.get());
