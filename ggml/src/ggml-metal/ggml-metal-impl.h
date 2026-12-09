@@ -1500,6 +1500,13 @@ typedef struct {
 } ggml_metal_kargs_dsv4_hc_comb;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  n_embd;
+    uint64_t nb01;
+    float    scale;
+} ggml_metal_kargs_mul_mv_hc_pre;
+
+typedef struct {
     int32_t  n_embd;
     int32_t  n_tokens;
     uint64_t nb_x0;
@@ -1587,5 +1594,14 @@ typedef struct {
 typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    uint64_t scales_offs;
+    int32_t  target_k;
+    int32_t  k_max;
+} ggml_metal_kargs_lm_head_bp1;
 
 #endif // GGML_METAL_IMPL

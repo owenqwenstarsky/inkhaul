@@ -47,6 +47,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_MUL_MAT_SCALE, // MUL_MAT + MUL by one f32 value (q8_0 weight scale in the mat-vec store)
+    GGML_METAL_FUSION_MUL_MAT_HC_PRE, // MUL_MAT(q8_0) + DSV4_HC_PRE gated (hc_up + sigmoid gate + stream mean)
     GGML_METAL_FUSION_SITU,         // SCALE + TANH + SCALE + SIGMOID + MUL + SCALE + TANH + SCALE + MUL (SiTU gate)
     GGML_METAL_FUSION_SITU_SCALED,  // MUL (expert scale of the merged gate_up) + the SiTU gate
     GGML_METAL_FUSION_MOE_REDUCE_SCALED, // MUL (expert scale of the down projection) + MOE_REDUCE

@@ -136,6 +136,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
     X(MUL_MM_TENSOR,   mul_mm_tensor)  \
+    X(LM_HEAD_BP1,     lm_head_bp1)    \
     X(QUANTIZE,        quantize)       \
     X(SOFTMAX,         softmax)        \
     X(NORM,            norm)           \
@@ -145,7 +146,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(TRI,             tri)            \
     X(SSM,             ssm)            \
     X(WKV,             wkv)            \
-    X(GATED_DELTA_NET, gated_delta_net)\
+    X(GATED_DELTA_NET,        gated_delta_net)       \
+    X(GATED_DELTA_NET_TENSOR, gated_delta_net_tensor)\
     X(SOLVE_TRI,       solve_tri)      \
     X(ROPE,            rope)           \
     X(CONV,            conv)           \
@@ -906,6 +908,19 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
 }
 
+#define GGML_METAL_LM_HEAD_SKETCH_MAX 4
+
+struct ggml_metal_lm_head_sketch_entry {
+    ggml_metal_buffer_t src0_buf;
+    void              * src0_metal;
+    size_t              src0_offs;
+    int64_t             ne00;
+    int64_t             ne01;
+    enum ggml_type      type;
+    size_t              sketch_size;
+    ggml_metal_buffer_t sketch_buf;
+};
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -929,7 +944,43 @@ struct ggml_metal_device {
     // see ggml_metal_device_keep_awake, made on the first call
     struct ggml_metal_keep_awake * awake;
     dispatch_once_t                awake_once;
+
+    // lazy 1-bit Hadamard sketch cache for large LM head weights
+    NSLock * lm_head_sketch_lock;
+    atomic_int lm_head_sketch_count;
+    struct ggml_metal_lm_head_sketch_entry lm_head_sketches[GGML_METAL_LM_HEAD_SKETCH_MAX];
+    int lm_head_sketch_next;
 };
+
+static void ggml_metal_device_invalidate_lm_head_sketches(ggml_metal_device_t dev, ggml_metal_buffer_t buf) {
+    if (!dev || !dev->lm_head_sketch_lock) {
+        return;
+    }
+    if (buf != NULL && atomic_load_explicit(&dev->lm_head_sketch_count, memory_order_relaxed) == 0) {
+        return;
+    }
+
+    ggml_metal_buffer_t to_free[GGML_METAL_LM_HEAD_SKETCH_MAX];
+    int n_free = 0;
+
+    [dev->lm_head_sketch_lock lock];
+    for (int i = 0; i < GGML_METAL_LM_HEAD_SKETCH_MAX; ++i) {
+        if (dev->lm_head_sketches[i].sketch_buf != NULL &&
+            (buf == NULL || dev->lm_head_sketches[i].src0_buf == buf)) {
+            to_free[n_free++] = dev->lm_head_sketches[i].sketch_buf;
+            memset(&dev->lm_head_sketches[i], 0, sizeof(dev->lm_head_sketches[i]));
+        }
+    }
+    if (n_free > 0) {
+        atomic_fetch_sub_explicit(&dev->lm_head_sketch_count, n_free, memory_order_relaxed);
+    }
+    [dev->lm_head_sketch_lock unlock];
+
+    // free outside the lock to avoid recursive locking in ggml_metal_buffer_free
+    for (int i = 0; i < n_free; ++i) {
+        ggml_metal_buffer_free(to_free[i]);
+    }
+}
 
 //
 // MTLResidenceSet wrapper
@@ -1473,6 +1524,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->rsets = nil;
                 }
 
+                dev->lm_head_sketch_lock = [[NSLock alloc] init];
+                atomic_init(&dev->lm_head_sketch_count, 0);
+
                 // print MTL GPU family:
                 GGML_LOG_INFO("%s: GPU name:   %s (%s)\n", __func__, dev->props.name, dev->props.desc);
 
@@ -1533,6 +1587,13 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
 
         ggml_metal_keep_awake_free(dev->awake);
         dev->awake = NULL;
+
+        // release cached LM head sketches before rsets_free asserts empty rsets
+        ggml_metal_device_invalidate_lm_head_sketches(dev, NULL);
+        if (dev->lm_head_sketch_lock) {
+            [dev->lm_head_sketch_lock release];
+            dev->lm_head_sketch_lock = nil;
+        }
 
         ggml_metal_rsets_free(dev->rsets);
 
@@ -2540,6 +2601,8 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 }
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+    ggml_metal_device_invalidate_lm_head_sketches(buf->dev, buf);
+
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
@@ -2566,6 +2629,8 @@ bool ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf) {
 }
 
 void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    ggml_metal_device_invalidate_lm_head_sketches(buf->dev, buf);
+
     if (buf->is_shared) {
         memset((char *) tensor->data + offset, value, size);
         return;
@@ -2594,6 +2659,8 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 }
 
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_metal_device_invalidate_lm_head_sketches(buf->dev, buf);
+
     if (buf->is_shared) {
         memcpy((char *) tensor->data + offset, data, size);
         return;
@@ -2718,6 +2785,8 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
 
 void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor * const * tensors, const void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    ggml_metal_device_invalidate_lm_head_sketches(buf->dev, buf);
+
     if (buf->is_shared) {
         for (size_t i = 0; i < n_tensors; i++) {
             if (sizes[i] == 0) {
@@ -2941,6 +3010,8 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
 }
 
 void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
+    ggml_metal_device_invalidate_lm_head_sketches(buf->dev, buf);
+
     if (buf->is_shared) {
         memset(buf->all_data, value, buf->all_size);
         return;
@@ -2985,6 +3056,115 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
     }
 
     GGML_LOG_ERROR("%s: error: tensor '%s' buffer is nil\n", __func__, t->name);
+
+    return res;
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_lm_head_sketch(
+        ggml_metal_device_t        dev,
+        const struct ggml_tensor * src0,
+        size_t                     sketch_size,
+        bool                     * need_build) {
+    struct ggml_metal_buffer_id res = { nil, 0 };
+    *need_build = false;
+
+    if (!dev || !dev->lm_head_sketch_lock || !src0) {
+        return res;
+    }
+
+    ggml_backend_buffer_t bbuf = src0->view_src ? src0->view_src->buffer : src0->buffer;
+    if (!bbuf || !bbuf->context) {
+        return res;
+    }
+
+    ggml_metal_buffer_t src0_buf = (ggml_metal_buffer_t) bbuf->context;
+    struct ggml_metal_buffer_id bid_src0 = ggml_metal_buffer_get_id(src0_buf, src0);
+    if (bid_src0.metal == nil) {
+        return res;
+    }
+
+    [dev->lm_head_sketch_lock lock];
+    for (int i = 0; i < GGML_METAL_LM_HEAD_SKETCH_MAX; ++i) {
+        const struct ggml_metal_lm_head_sketch_entry * e = &dev->lm_head_sketches[i];
+        if (e->sketch_buf != NULL &&
+            e->src0_buf == src0_buf &&
+            e->src0_metal == bid_src0.metal &&
+            e->src0_offs == bid_src0.offs &&
+            e->ne00 == src0->ne[0] &&
+            e->ne01 == src0->ne[1] &&
+            e->type == src0->type &&
+            e->sketch_size == sketch_size) {
+            res.metal = e->sketch_buf->buffers[0].metal;
+            res.offs  = 0;
+            [dev->lm_head_sketch_lock unlock];
+            return res;
+        }
+    }
+    [dev->lm_head_sketch_lock unlock];
+
+    // allocate private GPU buffer outside the lock
+    ggml_metal_buffer_t new_buf = ggml_metal_buffer_init(dev, sketch_size, false);
+    if (!new_buf || new_buf->n_buffers != 1) {
+        if (new_buf) {
+            ggml_metal_buffer_free(new_buf);
+        }
+        return res;
+    }
+
+    ggml_metal_buffer_t evicted = NULL;
+
+    [dev->lm_head_sketch_lock lock];
+    // re-check in case another thread built it concurrently
+    for (int i = 0; i < GGML_METAL_LM_HEAD_SKETCH_MAX; ++i) {
+        const struct ggml_metal_lm_head_sketch_entry * e = &dev->lm_head_sketches[i];
+        if (e->sketch_buf != NULL &&
+            e->src0_buf == src0_buf &&
+            e->src0_metal == bid_src0.metal &&
+            e->src0_offs == bid_src0.offs &&
+            e->ne00 == src0->ne[0] &&
+            e->ne01 == src0->ne[1] &&
+            e->type == src0->type &&
+            e->sketch_size == sketch_size) {
+            res.metal = e->sketch_buf->buffers[0].metal;
+            res.offs  = 0;
+            [dev->lm_head_sketch_lock unlock];
+            ggml_metal_buffer_free(new_buf);
+            return res;
+        }
+    }
+
+    int slot = -1;
+    for (int i = 0; i < GGML_METAL_LM_HEAD_SKETCH_MAX; ++i) {
+        if (dev->lm_head_sketches[i].sketch_buf == NULL) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = dev->lm_head_sketch_next;
+        dev->lm_head_sketch_next = (dev->lm_head_sketch_next + 1) % GGML_METAL_LM_HEAD_SKETCH_MAX;
+        evicted = dev->lm_head_sketches[slot].sketch_buf;
+    } else {
+        atomic_fetch_add_explicit(&dev->lm_head_sketch_count, 1, memory_order_relaxed);
+    }
+
+    dev->lm_head_sketches[slot].src0_buf    = src0_buf;
+    dev->lm_head_sketches[slot].src0_metal  = bid_src0.metal;
+    dev->lm_head_sketches[slot].src0_offs   = bid_src0.offs;
+    dev->lm_head_sketches[slot].ne00        = src0->ne[0];
+    dev->lm_head_sketches[slot].ne01        = src0->ne[1];
+    dev->lm_head_sketches[slot].type        = src0->type;
+    dev->lm_head_sketches[slot].sketch_size = sketch_size;
+    dev->lm_head_sketches[slot].sketch_buf  = new_buf;
+
+    res.metal = new_buf->buffers[0].metal;
+    res.offs  = 0;
+    *need_build = true;
+    [dev->lm_head_sketch_lock unlock];
+
+    if (evicted) {
+        ggml_metal_buffer_free(evicted);
+    }
 
     return res;
 }

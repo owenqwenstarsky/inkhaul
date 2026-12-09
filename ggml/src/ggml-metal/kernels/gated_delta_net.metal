@@ -213,6 +213,310 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4>;
 
+// Chunkwise WY-representation Gated DeltaNet for D=128, scalar decay (G=1), K=1.
+// Each threadgroup owns V=32 rows of one head and keeps its [32, 128] state in simdgroup_float8x8 registers.
+kernel void kernel_gated_delta_net_wy_f32(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * dst,
+        device       char * dst_fuse,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr short D   = 128;
+    constexpr short C   = 32;
+    constexpr short V   = 32;
+    constexpr short NSG = 4;
+    constexpr short NTG = 128;
+
+    const uint slice = tgpig.x;
+    const uint i21   = tgpig.y; // V head
+    const uint i23   = tgpig.z; // sequence
+    const uint v0    = slice * V;
+
+    const uint i01 = i21 % args.ne01;
+    const uint i11 = i21 % args.ne11;
+
+    const float scale = 1.0f / sqrt((float) D);
+
+    device const char  * q_base = q + (uint64_t) i23 * args.nb03 + (uint64_t) i01 * args.nb01;
+    device const char  * k_base = k + (uint64_t) i23 * args.nb13 + (uint64_t) i11 * args.nb11;
+    device const char  * v_base = v + (uint64_t) i23 * args.nb23 + (uint64_t) i21 * args.nb21;
+    device const float * b_base = (device const float *) b + ((uint64_t) i23 * args.ne22 * args.ne21 + i21);
+    device const float * g_base = (device const float *) g + ((uint64_t) i23 * args.ne22 * args.ne21 + i21);
+
+    device float * dst_attn = (device float *) dst + ((uint64_t) i23 * args.ne22 * args.ne21 + i21) * D;
+
+    const uint64_t state_base = ((uint64_t) i23 * args.ne21 + i21) * D * D + v0 * D;
+    const uint64_t attn_size  = (uint64_t) args.ne22 * args.ne21 * D * args.ne23;
+    const bool     fused      = args.nb_out > 0;
+
+    device const float * s_in  = (device const float *) s + state_base;
+    device       float * s_out = (fused ? (device float *) dst_fuse : (device float *) dst + attn_size) + state_base;
+
+    // 7328 floats (28.625 KiB)
+    threadgroup float * sk       = shmem;                // [32, 128]
+    threadgroup float * s_m0     = sk       + C * D;     // [32, 32] G_KK -> A, then P
+    threadgroup float * s_m1     = s_m0     + C * C;     // [32, 32] T, then sq_strip[8, 128], then y/pd tiles
+    threadgroup float * s_v0     = s_m1     + C * C;     // [32, 32] M0*K^T -> Delta^T -> D^T -> D_tilde^T
+    threadgroup float * s_prefix = s_v0     + V * C;     // [32]
+    threadgroup float * s_beta   = s_prefix + C;         // [32]
+    threadgroup float * s_exp_g  = s_beta   + C;         // [32]
+    threadgroup float * s_diag   = s_exp_g  + C;         // [64] 8x8 diagonal decay tile
+
+    simdgroup_float8x8 ms[16];
+    FOR_UNROLL (short ik = 0; ik < 16; ++ik) {
+        simdgroup_load(ms[ik], s_in + sgitg * 8 * D + ik * 8, D, 0, false);
+    }
+
+    if (tiitg < 64) {
+        s_diag[tiitg] = 0.0f;
+    }
+
+    constexpr short lower_ib[10] = { 0, 1, 1, 2, 2, 2, 3, 3, 3, 3 };
+    constexpr short lower_jb[10] = { 0, 0, 1, 0, 1, 2, 0, 1, 2, 3 };
+
+    for (int t0 = 0; t0 < args.ne22; t0 += C) {
+        const int valid = min((int) C, args.ne22 - t0);
+
+        for (short t = sgitg; t < C; t += NSG) {
+            if (t < valid) {
+                device const float * kt = (device const float *) (k_base + (uint64_t) (t0 + t) * args.nb12);
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    const short d = tiisg + j * 32;
+                    sk[t * D + d] = kt[d];
+                }
+            } else {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    const short d = tiisg + j * 32;
+                    sk[t * D + d] = 0.0f;
+                }
+            }
+        }
+
+        if (sgitg == 0) {
+            float g_val = (tiisg < valid) ? g_base[(uint64_t) (t0 + tiisg) * args.ne21] : 0.0f;
+            const float b_val = (tiisg < valid) ? b_base[(uint64_t) (t0 + tiisg) * args.ne21] : 0.0f;
+            FOR_UNROLL (short off = 1; off < 32; off <<= 1) {
+                const float prev = simd_shuffle_up(g_val, off);
+                if (tiisg >= off) {
+                    g_val += prev;
+                }
+            }
+            s_prefix[tiisg] = g_val;
+            s_beta[tiisg]   = b_val;
+            s_exp_g[tiisg]  = exp(g_val);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Lower triangle of K*K^T -> s_m0
+        for (short tid = sgitg; tid < 10; tid += NSG) {
+            const short ib = lower_ib[tid];
+            const short jb = lower_jb[tid];
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short ik = 0; ik < 16; ++ik) {
+                simdgroup_float8x8 ma, mb;
+                simdgroup_load(ma, sk + (ib * 8) * D + ik * 8, D, 0, false);
+                simdgroup_load(mb, sk + (jb * 8) * D + ik * 8, D, 0, true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+            simdgroup_store(acc, s_m0 + (ib * 8) * C + jb * 8, C, 0, false);
+        }
+
+        // M0*K^T -> s_v0 [32, 32]
+        FOR_UNROLL (short it = 0; it < 4; ++it) {
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short ik = 0; ik < 16; ++ik) {
+                simdgroup_float8x8 mk;
+                simdgroup_load(mk, sk + (it * 8) * D + ik * 8, D, 0, true);
+                simdgroup_multiply_accumulate(acc, ms[ik], mk, acc);
+            }
+            simdgroup_store(acc, s_v0 + (sgitg * 8) * C + it * 8, C, 0, false);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // A = strict_tril(beta * decay * K*K^T) in s_m0
+        for (short idx = tiitg; idx < C * C; idx += NTG) {
+            const short r = idx / C;
+            const short c = idx % C;
+            s_m0[idx] = (r < valid && c < r) ? s_m0[idx] * s_beta[r] * exp(s_prefix[r] - s_prefix[c]) : 0.0f;
+        }
+
+        // Delta^T = beta * (V^T - exp(Gamma) * M0*K^T) in s_v0
+        for (short t = sgitg; t < C; t += NSG) {
+            const float vv = (t < valid) ? ((device const float *) (v_base + (uint64_t) (t0 + t) * args.nb22))[v0 + tiisg] : 0.0f;
+            const float ks = s_v0[tiisg * C + t];
+            s_v0[tiisg * C + t] = (t < valid) ? s_beta[t] * (vv - s_exp_g[t] * ks) : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // T = (I + A)^-1 in s_m1; rows are independent so each simdgroup solves 8 rows in registers
+        for (short r = sgitg; r < C; r += NSG) {
+            const short c = tiisg;
+            float x = (c == r) ? 1.0f : (c < r ? -s_m0[r * C + c] : 0.0f);
+            for (short p = r - 1; p > 0; --p) {
+                const float xp = simd_shuffle(x, p);
+                if (c < p) {
+                    x -= xp * s_m0[p * C + c];
+                }
+            }
+            s_m1[r * C + c] = x;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // D^T = Delta^T * T^T
+        simdgroup_float8x8 m_d[4];
+        FOR_UNROLL (short it = 0; it < 4; ++it) {
+            m_d[it] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short jb = 0; jb <= it; ++jb) {
+                simdgroup_float8x8 mdel, mt;
+                simdgroup_load(mdel, s_v0 + (sgitg * 8) * C + jb * 8, C, 0, false);
+                simdgroup_load(mt,   s_m1 + (it * 8) * C + jb * 8,    C, 0, true);
+                simdgroup_multiply_accumulate(m_d[it], mdel, mt, m_d[it]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short it = 0; it < 4; ++it) {
+            simdgroup_store(m_d[it], s_v0 + (sgitg * 8) * C + it * 8, C, 0, false);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Stream Q in four 8-row strips into s_m1: build P in s_m0 and M0*Q^T in m_y
+        simdgroup_float8x8 m_y[4];
+        FOR_UNROLL (short qs = 0; qs < 4; ++qs) {
+            for (short lr = sgitg; lr < 8; lr += NSG) {
+                const short t = qs * 8 + lr;
+                if (t < valid) {
+                    device const float * qt = (device const float *) (q_base + (uint64_t) (t0 + t) * args.nb02);
+                    FOR_UNROLL (short j = 0; j < 4; ++j) {
+                        const short d = tiisg + j * 32;
+                        s_m1[lr * D + d] = qt[d] * scale;
+                    }
+                } else {
+                    FOR_UNROLL (short j = 0; j < 4; ++j) {
+                        const short d = tiisg + j * 32;
+                        s_m1[lr * D + d] = 0.0f;
+                    }
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sgitg <= qs) {
+                const short jb = sgitg;
+                simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                FOR_UNROLL (short ik = 0; ik < 16; ++ik) {
+                    simdgroup_float8x8 mq, mk;
+                    simdgroup_load(mq, s_m1 + ik * 8,              D, 0, false);
+                    simdgroup_load(mk, sk + (jb * 8) * D + ik * 8, D, 0, true);
+                    simdgroup_multiply_accumulate(acc, mq, mk, acc);
+                }
+                simdgroup_store(acc, s_m0 + (qs * 8) * C + jb * 8, C, 0, false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (short e = tiisg; e < 64; e += 32) {
+                    const short lr = e >> 3;
+                    const short lc = e & 7;
+                    const short r  = qs * 8 + lr;
+                    const short c  = jb * 8 + lc;
+                    s_m0[r * C + c] = (r < valid && c <= r) ? s_m0[r * C + c] * exp(s_prefix[r] - s_prefix[c]) : 0.0f;
+                }
+            }
+
+            m_y[qs] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short ik = 0; ik < 16; ++ik) {
+                simdgroup_float8x8 mq;
+                simdgroup_load(mq, s_m1 + ik * 8, D, 0, true);
+                simdgroup_multiply_accumulate(m_y[qs], ms[ik], mq, m_y[qs]);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Y^T = exp(Gamma) * M0*Q^T + D^T * P^T
+        threadgroup float * tile_y  = s_m1 + sgitg * 128;
+        threadgroup float * tile_pd = tile_y + 64;
+
+        FOR_UNROLL (short qs = 0; qs < 4; ++qs) {
+            simdgroup_float8x8 m_pd = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short jb = 0; jb <= qs; ++jb) {
+                simdgroup_float8x8 md, mp;
+                simdgroup_load(md, s_v0 + (sgitg * 8) * C + jb * 8, C, 0, false);
+                simdgroup_load(mp, s_m0 + (qs * 8) * C + jb * 8,    C, 0, true);
+                simdgroup_multiply_accumulate(m_pd, md, mp, m_pd);
+            }
+            simdgroup_store(m_y[qs], tile_y,  8, 0, false);
+            simdgroup_store(m_pd,    tile_pd, 8, 0, false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (short e = tiisg; e < 64; e += 32) {
+                const short rv = e & 7;
+                const short rt = e >> 3;
+                const short t  = qs * 8 + rt;
+                if (t < valid) {
+                    const short idx = rv * 8 + rt;
+                    dst_attn[(uint64_t) (t0 + t) * args.ne21 * D + (v0 + sgitg * 8 + rv)] =
+                        s_exp_g[t] * tile_y[idx] + tile_pd[idx];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // State update: M = exp(g_end) * M + D_tilde^T * K
+        const float g_end = s_prefix[valid - 1];
+        if (tiitg < 8) {
+            s_diag[tiitg * 9] = exp(g_end);
+        }
+        for (short idx = tiitg; idx < V * C; idx += NTG) {
+            const short t = idx % C;
+            s_v0[idx] = (t < valid) ? s_v0[idx] * exp(g_end - s_prefix[t]) : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 m_decay;
+        simdgroup_load(m_decay, s_diag, 8, 0, false);
+
+        simdgroup_float8x8 m_dt[4];
+        FOR_UNROLL (short it = 0; it < 4; ++it) {
+            simdgroup_load(m_dt[it], s_v0 + (sgitg * 8) * C + it * 8, C, 0, false);
+        }
+
+        FOR_UNROLL (short ik = 0; ik < 16; ++ik) {
+            simdgroup_float8x8 tmp;
+            simdgroup_multiply(tmp, m_decay, ms[ik]);
+            FOR_UNROLL (short it = 0; it < 4; ++it) {
+                simdgroup_float8x8 mk;
+                simdgroup_load(mk, sk + (it * 8) * D + ik * 8, D, 0, false);
+                simdgroup_multiply_accumulate(tmp, m_dt[it], mk, tmp);
+            }
+            ms[ik] = tmp;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    FOR_UNROLL (short ik = 0; ik < 16; ++ik) {
+        simdgroup_store(ms[ik], s_out + sgitg * 8 * D + ik * 8, D, 0, false);
+    }
+}
+
 #else
 // a simplified version of the above
 // no performance improvement, so keep the above version for now

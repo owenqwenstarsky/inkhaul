@@ -32,6 +32,8 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 //
 
 // tokens per expert
+size_t ggml_metal_op_mul_mat_extra(const struct ggml_tensor * op);
+
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
 
 // id map [n_tokens, n_expert]
@@ -55,6 +57,8 @@ bool ggml_metal_op_top_k_use_radix(const struct ggml_tensor * op);
 size_t ggml_metal_op_top_k_extra(const struct ggml_tensor * op);
 
 size_t ggml_metal_op_conv_2d_extra_tmp(const struct ggml_tensor * op);
+
+size_t ggml_metal_op_gated_delta_net_extra(const struct ggml_tensor * op);
 
 int ggml_metal_op_concat            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_repeat            (ggml_metal_op_t ctx, int idx);

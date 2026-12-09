@@ -10,6 +10,7 @@
 #include "ggml-rpc.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <cmath>
@@ -26,6 +27,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace {
 
@@ -281,7 +286,7 @@ struct moe_cache_lru {
 };
 
 // persistent threads for the disk reads of the cache misses, so that the SSD sees several reads at once
-// run(n_jobs, fn) calls fn(job, thread) for each job, on the calling thread (0) and the pool threads (1..n_threads - 1)
+// run(n_jobs, fn) runs high-priority sync jobs on thread 0 and workers 1..n_threads-1, preempting low-priority prefetch
 class moe_cache_io_pool {
 public:
     explicit moe_cache_io_pool(int n_threads) {
@@ -291,11 +296,13 @@ public:
     }
 
     ~moe_cache_io_pool() {
+        cancel_pref();
+        wait_pref();
         {
             std::lock_guard<std::mutex> lock(mtx);
             stop = true;
         }
-        cv_start.notify_all();
+        cv_work.notify_all();
         for (auto & t : threads) {
             t.join();
         }
@@ -303,7 +310,48 @@ public:
 
     int n_threads() const { return (int) threads.size() + 1; }
 
+    // launch low-priority background prefetch: wakes 1 worker for prep, wakes the rest only if >1 I/O jobs exist
+    void start_pref(std::function<size_t()> prep_fn, std::function<void(size_t, int)> job_fn) {
+        wait_pref();
+        if (threads.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            pref_prep_fn = std::move(prep_fn);
+            pref_job_fn  = std::move(job_fn);
+            pref_n_jobs  = 0;
+            pref_next.store(0, std::memory_order_relaxed);
+            pref_ready.store(false, std::memory_order_relaxed);
+            pref_cancel.store(false, std::memory_order_relaxed);
+            pref_prep_pending = true;
+            pref_busy         = 1;
+            pref_active       = true;
+        }
+        cv_work.notify_one();
+    }
+
+    void cancel_pref() {
+        pref_cancel.store(true, std::memory_order_relaxed);
+    }
+
+    bool is_pref_ready() const {
+        return pref_ready.load(std::memory_order_acquire);
+    }
+
+    void wait_pref() {
+        if (!pref_active) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_pref_done.wait(lock, [&] { return pref_busy == 0; });
+        pref_prep_fn = nullptr;
+        pref_job_fn  = nullptr;
+        pref_active  = false;
+    }
+
     // rethrows the first exception of a job, the jobs not started yet are skipped
+    // starts immediately on thread 0 and preempts any background prefetch on workers
     void run(size_t n_jobs, const std::function<void(size_t, int)> & fn) {
         if (threads.empty() || n_jobs <= 1) {
             for (size_t j = 0; j < n_jobs; ++j) {
@@ -313,21 +361,23 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(mtx);
-            job_fn       = &fn;
-            this->n_jobs = n_jobs;
-            next         = 0;
-            error        = nullptr;
-            n_busy       = (int) threads.size();
-            gen++;
+            sync_fn     = &fn;
+            sync_n_jobs = n_jobs;
+            sync_next.store(0, std::memory_order_relaxed);
+            sync_error  = nullptr;
+            sync_busy   = (int) threads.size();
+            sync_active.store(true, std::memory_order_release);
+            sync_gen++;
         }
-        cv_start.notify_all();
-        work(0);
+        cv_work.notify_all();
+        work_sync(0);
         std::exception_ptr err;
         {
             std::unique_lock<std::mutex> lock(mtx);
-            cv_done.wait(lock, [&] { return n_busy == 0; });
-            job_fn = nullptr;
-            err    = error;
+            cv_sync_done.wait(lock, [&] { return sync_busy == 0; });
+            sync_active.store(false, std::memory_order_relaxed);
+            sync_fn = nullptr;
+            err     = sync_error;
         }
         if (err) {
             std::rethrow_exception(err);
@@ -335,51 +385,128 @@ public:
     }
 
 private:
-    void work(int id) {
-        for (size_t j = next.fetch_add(1); j < n_jobs; j = next.fetch_add(1)) {
+    void work_sync(int id) {
+        for (size_t j = sync_next.fetch_add(1); j < sync_n_jobs; j = sync_next.fetch_add(1)) {
             try {
-                (*job_fn)(j, id);
+                (*sync_fn)(j, id);
             } catch (...) {
                 std::lock_guard<std::mutex> lock(mtx);
-                if (!error) {
-                    error = std::current_exception();
+                if (!sync_error) {
+                    sync_error = std::current_exception();
                 }
-                next = n_jobs;
+                sync_next = sync_n_jobs;
+            }
+        }
+    }
+
+    void work_pref_io(int id) {
+        while (!pref_cancel.load(std::memory_order_relaxed) && !sync_active.load(std::memory_order_relaxed)) {
+            const size_t j = pref_next.fetch_add(1);
+            if (j >= pref_n_jobs) {
+                break;
+            }
+            try {
+                pref_job_fn(j, id);
+            } catch (...) {
+                pref_cancel.store(true, std::memory_order_relaxed);
+                break;
             }
         }
     }
 
     void worker(int id) {
-        uint64_t seen = 0;
+        uint64_t seen_sync    = 0;
+        uint64_t seen_pref_io = 0;
         std::unique_lock<std::mutex> lock(mtx);
         while (true) {
-            cv_start.wait(lock, [&] { return stop || gen != seen; });
+            cv_work.wait(lock, [&] {
+                return stop || sync_gen != seen_sync || pref_prep_pending ||
+                       (pref_io_gen != seen_pref_io && id != pref_io_owner);
+            });
             if (stop) {
                 return;
             }
-            seen = gen;
-            lock.unlock();
-            work(id);
-            lock.lock();
-            if (--n_busy == 0) {
-                cv_done.notify_one();
+            if (sync_gen != seen_sync) {
+                seen_sync = sync_gen;
+                lock.unlock();
+                work_sync(id);
+                lock.lock();
+                if (--sync_busy == 0) {
+                    cv_sync_done.notify_one();
+                }
+                continue;
+            }
+            if (pref_prep_pending) {
+                pref_prep_pending = false;
+                lock.unlock();
+                if (!pref_cancel.load(std::memory_order_relaxed) && !sync_active.load(std::memory_order_relaxed)) {
+                    try {
+                        pref_n_jobs = pref_prep_fn();
+                    } catch (...) {
+                        pref_n_jobs = 0;
+                        pref_cancel.store(true, std::memory_order_relaxed);
+                    }
+                }
+                pref_ready.store(true, std::memory_order_release);
+                if (pref_n_jobs > 1 && threads.size() > 1 &&
+                        !pref_cancel.load(std::memory_order_relaxed) && !sync_active.load(std::memory_order_relaxed)) {
+                    lock.lock();
+                    if (!pref_cancel.load(std::memory_order_relaxed) && !sync_active.load(std::memory_order_relaxed)) {
+                        pref_io_owner = id;
+                        pref_io_gen++;
+                        seen_pref_io = pref_io_gen;
+                        pref_busy   += (int) threads.size() - 1;
+                        cv_work.notify_all();
+                    }
+                    lock.unlock();
+                }
+                if (pref_n_jobs > 0) {
+                    work_pref_io(id);
+                }
+                lock.lock();
+                if (--pref_busy == 0) {
+                    cv_pref_done.notify_one();
+                }
+                continue;
+            }
+            if (pref_io_gen != seen_pref_io && id != pref_io_owner) {
+                seen_pref_io = pref_io_gen;
+                lock.unlock();
+                work_pref_io(id);
+                lock.lock();
+                if (--pref_busy == 0) {
+                    cv_pref_done.notify_one();
+                }
             }
         }
     }
 
     std::vector<std::thread> threads;
     std::mutex               mtx;
-    std::condition_variable  cv_start;
-    std::condition_variable  cv_done;
+    std::condition_variable  cv_work;
+    std::condition_variable  cv_sync_done;
+    std::condition_variable  cv_pref_done;
 
-    // the current run, set under mtx before the threads start
-    const std::function<void(size_t, int)> * job_fn = nullptr;
-    size_t              n_jobs = 0;
-    std::atomic<size_t> next   = 0;
-    std::exception_ptr  error;
-    uint64_t            gen    = 0;
-    int                 n_busy = 0;
-    bool                stop   = false;
+    const std::function<void(size_t, int)> * sync_fn = nullptr;
+    size_t              sync_n_jobs = 0;
+    std::atomic<size_t> sync_next   = 0;
+    std::exception_ptr  sync_error;
+    uint64_t            sync_gen    = 0;
+    int                 sync_busy   = 0;
+    std::atomic<bool>   sync_active = false;
+
+    std::function<size_t()>          pref_prep_fn;
+    std::function<void(size_t, int)> pref_job_fn;
+    size_t              pref_n_jobs       = 0;
+    std::atomic<size_t> pref_next         = 0;
+    std::atomic<bool>   pref_ready        = false;
+    std::atomic<bool>   pref_cancel       = false;
+    bool                pref_prep_pending = false;
+    uint64_t            pref_io_gen       = 0;
+    int                 pref_io_owner     = -1;
+    int                 pref_busy         = 0;
+    bool                pref_active       = false;
+    bool                stop              = false;
 };
 
 // gate, up, down or gate_up, down
@@ -413,8 +540,9 @@ struct llama_moe_cache::impl {
         size_t  misses  = 0;
         size_t  bytes   = 0;
         size_t  bytes_server = 0; // read by RPC servers from their copies of the model files
-        int64_t read_us = 0;      // of the local reads
-        size_t  n_used  = 0;      // selected experts (with repeats) that the device computed
+        size_t  pref_bytes   = 0; // bytes served from the async prefetch buffer
+        int64_t read_us      = 0; // of the local reads
+        size_t  n_used       = 0; // selected experts (with repeats) that the device computed
     };
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
@@ -474,14 +602,37 @@ struct llama_moe_cache::impl {
     // each I/O thread has its own staging buffer of this size, or of the largest expert if larger
     static constexpr size_t staging_size = 8ull*1024*1024;
     static constexpr int    n_io_threads_default = 4;
+    static constexpr int    max_pref_experts = 8;
 
-    // a read of consecutive experts of one tensor into consecutive slots
+    // a read of consecutive experts of one tensor into consecutive slots, or a copy from pref_mem when pref_src != nullptr
     struct read_job {
         const ggml_tensor * w;
         ggml_tensor *       bank;
         size_t              offs_src;
         size_t              offs_dst;
         size_t              size;
+        const uint8_t *     pref_src;
+    };
+
+    struct pref_slot {
+        int32_t expert = -1;
+        std::atomic<uint32_t> tensors_done{0};
+    };
+
+    struct pref_job {
+        const ggml_tensor * w;
+        size_t              offs_src;
+        size_t              size;
+        int32_t             slot;
+        int32_t             ie;
+        size_t              dst_offs;
+    };
+
+    struct pending_pref {
+        size_t  ie;
+        int32_t expert;
+        int32_t slot;
+        int32_t pref_k;
     };
 
     const llama_model & model;
@@ -522,6 +673,41 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> staging_mem;   // else plain memory (Metal)
     std::unique_ptr<moe_cache_io_pool> io_pool;
     std::mutex set_mtx; // the uploads to the banks, the backends do not promise concurrent set_tensor
+
+    // speculative 1-layer-ahead CPU-predicted async prefetch (host buffer, never evicts LRU on false positives)
+    struct pref_router_q8 {
+        int64_t n_embd = 0;
+        int32_t n_exp  = 0;
+        std::vector<int8_t> w_q;       // [n_exp * n_embd]
+        std::vector<float>  w_scale;   // [n_exp]
+        // online affine drift calibration in router logit space: l_cal = gamma * l_raw + b
+        float               gamma      = 0.5f;
+        bool                calib_init = false;
+        std::vector<float>  b;         // [n_exp]
+        std::vector<float>  last_lraw; // [n_exp]
+        bool                has_lraw   = false;
+    };
+
+    int   pref_max_experts = -1; // -1 = auto, 0 = off
+    float pref_margin      = 0.10f;
+    bool  pref_margin_set  = false;
+    std::array<pref_slot, max_pref_experts> pref_slots;
+    std::vector<pref_job>       pref_jobs;
+    std::vector<pending_pref>   pref_pending;
+    std::vector<uint8_t>        pref_mem;
+    std::vector<pref_router_q8> pref_routers; // [n_layer] lazy int8 router copies for fast low-bandwidth CPU scoring
+    size_t pref_expert_stride = 0;
+    std::vector<size_t>       pref_tensor_offs;
+    std::vector<float>        pref_res_buf;
+    std::vector<float>        pref_cur_buf;
+    int32_t                   pref_cur_layer = -1;
+    std::vector<float>        pref_vec_buf;
+    std::vector<float>        pref_cal_buf;
+    std::vector<int8_t>       pref_vec_q8;
+    std::vector<uint8_t>      pref_cached;
+    std::vector<std::pair<float, int32_t>> pref_scores;
+    int32_t pref_layer = -1;
+    int32_t pref_count = 0;
 
     decltype(ggml_backend_rpc_dev_set_tensors_from_file) * rpc_set_from_file = nullptr;
     std::vector<ggml_backend_rpc_file_read> server_reads;
@@ -939,6 +1125,13 @@ struct llama_moe_cache::impl {
             if (const char * env = getenv("LLAMA_LONGHAUL_IO_THREADS"); env != nullptr && *env != '\0') {
                 n_io_threads = std::clamp(atoi(env), 1, 64);
             }
+            if (const char * env = getenv("LLAMA_LONGHAUL_PREFETCH"); env != nullptr && *env != '\0') {
+                pref_max_experts = std::clamp(atoi(env), 0, max_pref_experts);
+            }
+            if (const char * env = getenv("LLAMA_LONGHAUL_PREF_MARGIN"); env != nullptr && *env != '\0') {
+                pref_margin     = (float) atof(env);
+                pref_margin_set = true;
+            }
             io_pool = std::make_unique<moe_cache_io_pool>(n_io_threads);
 
             // pinned memory makes the uploads to a discrete GPU faster, the buffers are shared by all devices
@@ -1138,10 +1331,411 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        cancel_prefetch();
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
         }
+    }
+
+    void cancel_prefetch() {
+        if (io_pool) {
+            io_pool->cancel_pref();
+            io_pool->wait_pref();
+        }
+        pref_layer = -1;
+        pref_count = 0;
+    }
+
+    void ensure_pref_buf() {
+        if (!pref_mem.empty()) {
+            return;
+        }
+        size_t max_bytes = 0;
+        for (const layer & l : layers) {
+            size_t sum = 0;
+            for (const ggml_tensor * w : l.experts) {
+                if (w->nb[2] > SIZE_MAX - sum) {
+                    return;
+                }
+                sum += w->nb[2];
+            }
+            max_bytes = std::max(max_bytes, sum);
+        }
+        if (max_bytes == 0 || max_bytes > (SIZE_MAX - 64) / max_pref_experts) {
+            return;
+        }
+        pref_expert_stride = GGML_PAD(max_bytes, 64);
+        pref_mem.resize(pref_expert_stride * max_pref_experts);
+    }
+
+    // fast int8 router scoring on CPU (ARM NEON dotprod when available)
+    static void score_router_q8(const pref_router_q8 & rq, const float * x_vec, std::vector<int8_t> & x_q8, float * out_logits) {
+        const int64_t n_embd = rq.n_embd;
+        const int32_t n_exp  = rq.n_exp;
+        x_q8.resize((size_t) n_embd);
+
+        float x_amax = 0.0f;
+        for (int64_t j = 0; j < n_embd; ++j) {
+            x_amax = std::max(x_amax, std::fabs(x_vec[j]));
+        }
+        const float x_scale = x_amax > 0.0f ? x_amax / 127.0f : 0.0f;
+        const float x_inv   = x_scale > 0.0f ? 1.0f / x_scale : 0.0f;
+        for (int64_t j = 0; j < n_embd; ++j) {
+            x_q8[j] = (int8_t) std::clamp((int) std::lround(x_vec[j] * x_inv), -127, 127);
+        }
+        const int8_t * xq = x_q8.data();
+
+        for (int32_t e = 0; e < n_exp; ++e) {
+            const int8_t * wq = rq.w_q.data() + (size_t) e * (size_t) n_embd;
+            int32_t acc = 0;
+            int64_t j = 0;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            int32x4_t v0 = vdupq_n_s32(0);
+            int32x4_t v1 = vdupq_n_s32(0);
+            int32x4_t v2 = vdupq_n_s32(0);
+            int32x4_t v3 = vdupq_n_s32(0);
+            for (; j + 63 < n_embd; j += 64) {
+                v0 = vdotq_s32(v0, vld1q_s8(wq + j +  0), vld1q_s8(xq + j +  0));
+                v1 = vdotq_s32(v1, vld1q_s8(wq + j + 16), vld1q_s8(xq + j + 16));
+                v2 = vdotq_s32(v2, vld1q_s8(wq + j + 32), vld1q_s8(xq + j + 32));
+                v3 = vdotq_s32(v3, vld1q_s8(wq + j + 48), vld1q_s8(xq + j + 48));
+            }
+            acc = vaddvq_s32(vaddq_s32(vaddq_s32(v0, v1), vaddq_s32(v2, v3)));
+#endif
+            for (; j < n_embd; ++j) {
+                acc += (int32_t) wq[j] * (int32_t) xq[j];
+            }
+            out_logits[e] = (float) acc * rq.w_scale[e] * x_scale;
+        }
+    }
+
+    // update online affine drift calibration in router logit space from true router input x_true
+    static void update_pref_calib(pref_router_q8 & rq, const float * x_true, std::vector<int8_t> & x_q8, std::vector<float> & l_true) {
+        if (!rq.has_lraw || (int32_t) rq.last_lraw.size() != rq.n_exp || rq.w_q.empty()) {
+            return;
+        }
+        const int32_t n_exp = rq.n_exp;
+        l_true.resize((size_t) n_exp);
+        score_router_q8(rq, x_true, x_q8, l_true.data());
+
+        const float * l_raw = rq.last_lraw.data();
+        double mr = 0.0, mt = 0.0;
+        for (int32_t e = 0; e < n_exp; ++e) {
+            mr += l_raw[e];
+            mt += l_true[e];
+        }
+        mr /= (double) n_exp;
+        mt /= (double) n_exp;
+        double cov = 0.0, var = 0.0;
+        for (int32_t e = 0; e < n_exp; ++e) {
+            const double dr = l_raw[e] - mr;
+            const double dt = l_true[e] - mt;
+            cov += dr * dt;
+            var += dr * dr;
+        }
+        const float alpha = 0.12f;
+        const float g_obs = var > 1e-6 ? std::clamp((float) (cov / var), 0.1f, 1.5f) : 0.5f;
+        rq.gamma = rq.calib_init ? (1.0f - alpha) * rq.gamma + alpha * g_obs : g_obs;
+        rq.b.resize((size_t) n_exp);
+        const float g = rq.gamma;
+        if (!rq.calib_init) {
+            for (int32_t e = 0; e < n_exp; ++e) {
+                rq.b[e] = l_true[e] - g * l_raw[e];
+            }
+            rq.calib_init = true;
+        } else {
+            const float keep = 1.0f - alpha;
+            for (int32_t e = 0; e < n_exp; ++e) {
+                rq.b[e] = keep * rq.b[e] + alpha * (l_true[e] - g * l_raw[e]);
+            }
+        }
+        rq.has_lraw = false;
+    }
+
+    // locate an already-computed residual input in the split graph to predict the next layer's experts on CPU
+    void maybe_start_prefetch(int32_t il, ggml_cgraph * graph, int64_t n_tokens) {
+        const int32_t next_il = il + 1;
+        if (pref_max_experts == 0 || split_expert || n_tokens <= 0 || n_tokens > 8 || !io_pool || io_pool->n_threads() <= 1) {
+            return;
+        }
+
+        // check whether a tensor was produced before this split (so its data is valid right now)
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        auto is_from_earlier_split = [&](const ggml_tensor * t, int before_idx) -> bool {
+            if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+                return false;
+            }
+            const ggml_tensor * base = t->view_src ? t->view_src : t;
+            for (int i = 0; i < before_idx; ++i) {
+                const ggml_tensor * node = ggml_graph_node(graph, i);
+                if (!ggml_is_view(node) && (node == base || node->view_src == base)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // grab current layer's true router input (src[1] of first MUL_MAT_ID) for causal online drift calibration
+        pref_cur_layer = -1;
+        if (n_tokens == 1 && il >= 0 && il < (int32_t) pref_routers.size() && pref_routers[il].has_lraw) {
+            const int64_t cur_embd = pref_routers[il].n_embd;
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(graph, i);
+                if (node->op == GGML_OP_MUL_MAT_ID && node->src[1] &&
+                        node->src[1]->ne[0] == cur_embd &&
+                        node->src[1]->ne[1] == 1 &&
+                        node->src[1]->ne[2] == 1 &&
+                        is_from_earlier_split(node->src[1], i)) {
+                    pref_cur_buf.resize((size_t) cur_embd);
+                    ggml_backend_tensor_get(node->src[1], pref_cur_buf.data(), 0, (size_t) cur_embd * sizeof(float));
+                    pref_cur_layer = il;
+                    break;
+                }
+            }
+        }
+
+        if (next_il < 0 || next_il >= (int32_t) layers.size() || layers[next_il].parts.empty()) {
+            if (pref_cur_layer == il) {
+                update_pref_calib(pref_routers[il], pref_cur_buf.data(), pref_vec_q8, pref_cal_buf);
+                pref_cur_layer = -1;
+            }
+            return;
+        }
+        const layer & nl = layers[next_il];
+        if (nl.experts.empty() || nl.experts.size() > 32) {
+            return;
+        }
+        const group  & ng = groups[nl.parts[0].ig];
+        const device & nd = devices[ng.id];
+        if (!nd.gate_safe) {
+            return;
+        }
+
+        const llama_layer & next_ml = model.layers[next_il];
+        const ggml_tensor * w_router = next_ml.ffn_gate_inp;
+        if (!w_router || w_router->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_router) || w_router->data == nullptr) {
+            return;
+        }
+        const int64_t n_embd = w_router->ne[0];
+        const int32_t n_exp  = ng.lru.n_expert;
+        if (w_router->ne[1] != n_exp || n_embd <= 0) {
+            return;
+        }
+
+        const ggml_tensor * pred_in = nullptr;
+        const ggml_tensor * w_norm  = nullptr;
+        int64_t hc = 1;
+
+        // HC architectures (e.g. qwen4exp): post-attention res_hc [n_embd, hc, nt] is src[1] of the first DSV4_HC_POST
+        if (next_ml.hc_ffn_norm && next_ml.hc_ffn_norm->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(next_ml.hc_ffn_norm) && next_ml.hc_ffn_norm->data != nullptr &&
+                next_ml.hc_ffn_norm->ne[0] == n_embd && next_ml.hc_ffn_norm->ne[1] > 1) {
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(graph, i);
+                if (node->op == GGML_OP_DSV4_HC_POST && node->src[1] &&
+                        node->src[1]->ne[0] == n_embd &&
+                        node->src[1]->ne[1] == next_ml.hc_ffn_norm->ne[1] &&
+                        node->src[1]->ne[2] == n_tokens &&
+                        is_from_earlier_split(node->src[1], i)) {
+                    pred_in = node->src[1];
+                    w_norm  = next_ml.hc_ffn_norm;
+                    hc      = pred_in->ne[1];
+                    break;
+                }
+            }
+        }
+
+        // generic MoE fallback: cur [n_embd, 1, nt] is src[1] of the first MUL_MAT_ID
+        if (!pred_in) {
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(graph, i);
+                if (node->op == GGML_OP_MUL_MAT_ID && node->src[1] &&
+                        node->src[1]->ne[0] == n_embd &&
+                        node->src[1]->ne[1] == 1 &&
+                        node->src[1]->ne[2] == n_tokens &&
+                        is_from_earlier_split(node->src[1], i)) {
+                    pred_in = node->src[1];
+                    hc      = 1;
+                    break;
+                }
+            }
+        }
+        if (!pred_in) {
+            return;
+        }
+
+        ensure_pref_buf();
+        if (pref_mem.empty()) {
+            return;
+        }
+
+        // copy the tiny residual (32 KiB for nt=1) and snapshot cache occupancy before returning to open the GPU gate
+        const size_t n_floats = (size_t) n_embd * (size_t) hc * (size_t) n_tokens;
+        pref_res_buf.resize(n_floats);
+        ggml_backend_tensor_get(pred_in, pref_res_buf.data(), 0, n_floats * sizeof(float));
+
+        const int32_t * nslots = ng.lru.slot_map[nl.owner];
+        pref_cached.resize(n_exp);
+        for (int32_t e = 0; e < n_exp; ++e) {
+            pref_cached[e] = nslots[e] < ng.lru.n_slots ? 1 : 0;
+        }
+
+        pref_tensor_offs.resize(nl.experts.size());
+        size_t off = 0;
+        for (size_t ie = 0; ie < nl.experts.size(); ++ie) {
+            pref_tensor_offs[ie] = off;
+            off += nl.experts[ie]->nb[2];
+        }
+
+        pref_layer = next_il;
+        pref_count = 0;
+        const float eps = model.hparams.f_norm_rms_eps;
+        const float * w_router_ptr = (const float *) w_router->data;
+        const float * w_norm_ptr   = w_norm ? (const float *) w_norm->data : nullptr;
+
+        // lazily quantize this layer's router once to int8 (4x smaller DRAM traffic, ARM dotprod)
+        if (pref_routers.size() != layers.size()) {
+            pref_routers.resize(layers.size());
+        }
+        pref_router_q8 & rq = pref_routers[next_il];
+        if (rq.w_q.empty()) {
+            rq.n_embd = n_embd;
+            rq.n_exp  = n_exp;
+            rq.w_q.resize((size_t) n_exp * (size_t) n_embd);
+            rq.w_scale.resize((size_t) n_exp);
+            for (int32_t e = 0; e < n_exp; ++e) {
+                const float * wr = w_router_ptr + (size_t) e * (size_t) n_embd;
+                float amax = 0.0f;
+                for (int64_t j = 0; j < n_embd; ++j) {
+                    amax = std::max(amax, std::fabs(wr[j]));
+                }
+                const float sc = amax > 0.0f ? amax / 127.0f : 0.0f;
+                const float inv_sc = sc > 0.0f ? 1.0f / sc : 0.0f;
+                rq.w_scale[e] = sc;
+                int8_t * dst_q = rq.w_q.data() + (size_t) e * (size_t) n_embd;
+                for (int64_t j = 0; j < n_embd; ++j) {
+                    dst_q[j] = (int8_t) std::clamp((int) std::lround(wr[j] * inv_sc), -127, 127);
+                }
+            }
+        }
+
+        const double cache_frac = (ng.n_owners > 0 && nd.n_owned > 0)
+            ? (double) ng.n_slots / ((double) ng.n_owners * (double) nd.n_owned)
+            : 0.0;
+        const int32_t max_lim = pref_max_experts > 0 ? pref_max_experts : (rq.calib_init ? 3 : (cache_frac >= 0.10 ? 2 : 3));
+        const float   margin  = pref_margin_set ? pref_margin : (rq.calib_init ? 0.02f : pref_margin);
+        const int32_t cal_il  = pref_cur_layer;
+
+        io_pool->start_pref(
+            [this, cal_il, next_il, n_embd, hc, n_tokens, n_exp, eps, max_lim, margin, w_norm_ptr]() -> size_t {
+                if (cal_il >= 0 && cal_il < (int32_t) pref_routers.size()) {
+                    update_pref_calib(pref_routers[cal_il], pref_cur_buf.data(), pref_vec_q8, pref_cal_buf);
+                }
+
+                const layer & nl = layers[next_il];
+                pref_router_q8 & rq = pref_routers[next_il];
+                pref_vec_buf.resize((size_t) n_embd);
+                pref_cal_buf.resize((size_t) n_exp);
+                pref_scores.resize((size_t) n_exp);
+
+                int32_t n_cand = 0;
+                const int32_t k_top   = std::min(n_exp, n_expert_used);
+                const int32_t k_sort  = std::min(n_exp, k_top + 1);
+                const float   inv_hc  = 1.0f / (float) hc;
+
+                for (int64_t t = 0; t < n_tokens && n_cand < max_lim; ++t) {
+                    const float * x_tok = pref_res_buf.data() + (size_t) t * (size_t) hc * (size_t) n_embd;
+                    const float * x_raw = x_tok;
+                    if (w_norm_ptr != nullptr) {
+                        std::fill(pref_vec_buf.begin(), pref_vec_buf.end(), 0.0f);
+                        for (int64_t s = 0; s < hc; ++s) {
+                            const float * xs = x_tok + (size_t) s * (size_t) n_embd;
+                            const float * ws = w_norm_ptr + (size_t) s * (size_t) n_embd;
+                            float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
+                            int64_t j = 0;
+                            for (; j + 3 < n_embd; j += 4) {
+                                ss0 += xs[j + 0] * xs[j + 0];
+                                ss1 += xs[j + 1] * xs[j + 1];
+                                ss2 += xs[j + 2] * xs[j + 2];
+                                ss3 += xs[j + 3] * xs[j + 3];
+                            }
+                            float ss = (ss0 + ss1) + (ss2 + ss3);
+                            for (; j < n_embd; ++j) {
+                                ss += xs[j] * xs[j];
+                            }
+                            const float inv = inv_hc / std::sqrt(ss / (float) n_embd + eps);
+                            for (int64_t i = 0; i < n_embd; ++i) {
+                                pref_vec_buf[i] += xs[i] * inv * ws[i];
+                            }
+                        }
+                        x_raw = pref_vec_buf.data();
+                    }
+
+                    score_router_q8(rq, x_raw, pref_vec_q8, pref_cal_buf.data());
+
+                    if (n_tokens == 1) {
+                        rq.last_lraw.assign(pref_cal_buf.data(), pref_cal_buf.data() + n_exp);
+                        rq.has_lraw = true;
+                    }
+
+                    if (rq.calib_init && (int32_t) rq.b.size() == n_exp) {
+                        const float g = rq.gamma;
+                        const float * b = rq.b.data();
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            pref_scores[e] = { g * pref_cal_buf[e] + b[e], e };
+                        }
+                    } else {
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            pref_scores[e] = { pref_cal_buf[e], e };
+                        }
+                    }
+
+                    std::partial_sort(pref_scores.begin(), pref_scores.begin() + k_sort, pref_scores.end(),
+                            [](const auto & a, const auto & b) { return a.first > b.first; });
+                    const float cutoff = (k_sort > k_top ? pref_scores[k_top].first : -INFINITY) + margin;
+
+                    for (int32_t p = 0; p < k_top && n_cand < max_lim; ++p) {
+                        if (margin > 0.0f && pref_scores[p].first < cutoff) {
+                            break;
+                        }
+                        const int32_t e = pref_scores[p].second;
+                        if (pref_cached[e]) {
+                            continue;
+                        }
+                        bool dup = false;
+                        for (int32_t k = 0; k < n_cand; ++k) {
+                            if (pref_slots[k].expert == e) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) {
+                            continue;
+                        }
+                        pref_slots[n_cand].expert = e;
+                        pref_slots[n_cand].tensors_done.store(0, std::memory_order_relaxed);
+                        n_cand++;
+                    }
+                }
+
+                pref_jobs.clear();
+                for (int32_t k = 0; k < n_cand; ++k) {
+                    const int32_t e = pref_slots[k].expert;
+                    for (size_t ie = 0; ie < nl.experts.size(); ++ie) {
+                        const ggml_tensor * w = nl.experts[ie];
+                        const size_t expert_size = w->nb[2];
+                        pref_jobs.push_back({ w, (size_t) e * expert_size, expert_size, k, (int32_t) ie, (size_t) k * pref_expert_stride + pref_tensor_offs[ie] });
+                    }
+                }
+                pref_count = n_cand;
+                return pref_jobs.size();
+            },
+            [this](size_t j, int) {
+                const pref_job & pj = pref_jobs[j];
+                model.longhaul_read(pj.w, pref_mem.data() + pj.dst_offs, pj.offs_src, pj.size);
+                pref_slots[pj.slot].tensors_done.fetch_or(1u << pj.ie, std::memory_order_release);
+            });
     }
 
     // the parts of layer il for n_tokens tokens, nullptr if the layer is not cached
@@ -1317,42 +1911,126 @@ struct llama_moe_cache::impl {
             ggml_backend_synchronize(d.backend);
         }
 
-        // read the missing experts from the model files, consecutive experts going to consecutive slots are read together
+        // cancel any speculative prefetch without blocking yet so thread 0 starts unpredicted misses immediately
         const int64_t t_start_us = ggml_time_us();
+        io_pool->cancel_pref();
+
+        const bool have_pref = (pref_layer == il && io_pool->is_pref_ready() && pref_count > 0 && !fills.empty());
+        auto find_pref_k = [&](int32_t expert) -> int32_t {
+            if (!have_pref) {
+                return -1;
+            }
+            for (int32_t k = 0; k < pref_count; ++k) {
+                if (pref_slots[k].expert == expert) {
+                    return k;
+                }
+            }
+            return -1;
+        };
+
+        auto run_jobs = [&](const std::vector<read_job> & batch) {
+            if (batch.empty()) {
+                return;
+            }
+            if (d.gate_safe) {
+                io_pool->run(batch.size(), [&](size_t j, int) {
+                    const read_job & job = batch[j];
+                    uint8_t * dst_ptr = (uint8_t *) job.bank->data + job.offs_dst;
+                    if (job.pref_src != nullptr) {
+                        memcpy(dst_ptr, job.pref_src, job.size);
+                    } else {
+                        model.longhaul_read(job.w, dst_ptr, job.offs_src, job.size);
+                    }
+                });
+            } else {
+                io_pool->run(batch.size(), [&](size_t j, int thread) {
+                    const read_job & job = batch[j];
+                    const uint8_t * src_ptr = job.pref_src;
+                    if (src_ptr == nullptr) {
+                        uint8_t * buf = staging[thread];
+                        model.longhaul_read(job.w, buf, job.offs_src, job.size);
+                        src_ptr = buf;
+                    }
+                    std::lock_guard<std::mutex> lock(set_mtx);
+                    ggml_backend_tensor_set(job.bank, src_ptr, job.offs_dst, job.size);
+                });
+            }
+        };
+
+        // read the missing experts from the model files, consecutive experts going to consecutive slots are read together
         size_t bytes = 0;
+        size_t pref_hit_bytes = 0;
         jobs.clear();
+        pref_pending.clear();
         for (size_t ie = 0; ie < l.experts.size(); ++ie) {
             const ggml_tensor * w    = l.experts[ie];
             ggml_tensor       * bank = g.banks[ie];
             const size_t expert_size = w->nb[2];
-            const size_t max_run     = std::max<size_t>(1, staging_thread_size/expert_size);
+            const size_t max_run     = d.gate_safe ? fills.size() : std::max<size_t>(1, staging_thread_size/expert_size);
             for (size_t i = 0; i < fills.size();) {
+                const int32_t pk = find_pref_k(fills[i].expert);
+                if (pk >= 0) {
+                    if (pref_slots[pk].tensors_done.load(std::memory_order_acquire) & (1u << ie)) {
+                        const uint8_t * src_ptr = pref_mem.data() + (size_t) pk * pref_expert_stride + pref_tensor_offs[ie];
+                        jobs.push_back({ w, bank, 0, fills[i].slot * expert_size, expert_size, src_ptr });
+                        bytes          += expert_size;
+                        pref_hit_bytes += expert_size;
+                    } else {
+                        pref_pending.push_back({ ie, fills[i].expert, fills[i].slot, pk });
+                    }
+                    i++;
+                    continue;
+                }
                 size_t n = 1;
-                while (i + n < fills.size() && n < max_run && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                while (i + n < fills.size() && n < max_run &&
+                        fills[i + n].expert == fills[i].expert + (int32_t) n &&
+                        fills[i + n].slot == fills[i].slot + (int32_t) n &&
+                        find_pref_k(fills[i + n].expert) < 0) {
                     n++;
                 }
-                jobs.push_back({ w, bank, fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size });
+                jobs.push_back({ w, bank, fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size, nullptr });
                 bytes += n*expert_size;
                 i += n;
             }
         }
-        io_pool->run(jobs.size(), [&](size_t j, int thread) {
-            const read_job & job = jobs[j];
-            uint8_t * buf = staging[thread];
-            model.longhaul_read(job.w, buf, job.offs_src, job.size);
-            std::lock_guard<std::mutex> lock(set_mtx);
-            ggml_backend_tensor_set(job.bank, buf, job.offs_dst, job.size);
-        });
+
+        // start unpredicted reads + ready prefetch copies immediately while finishing workers join
+        run_jobs(jobs);
+        io_pool->wait_pref();
+
+        // reclaim any predicted tensors that completed while run_jobs ran, and read any that were canceled before starting
+        if (!pref_pending.empty()) {
+            jobs.clear();
+            for (const pending_pref & pp : pref_pending) {
+                const ggml_tensor * w    = l.experts[pp.ie];
+                ggml_tensor       * bank = g.banks[pp.ie];
+                const size_t expert_size = w->nb[2];
+                if (pref_slots[pp.pref_k].tensors_done.load(std::memory_order_acquire) & (1u << pp.ie)) {
+                    const uint8_t * src_ptr = pref_mem.data() + (size_t) pp.pref_k * pref_expert_stride + pref_tensor_offs[pp.ie];
+                    jobs.push_back({ w, bank, 0, pp.slot * expert_size, expert_size, src_ptr });
+                    pref_hit_bytes += expert_size;
+                } else {
+                    jobs.push_back({ w, bank, (size_t) pp.expert * expert_size, (size_t) pp.slot * expert_size, expert_size, nullptr });
+                }
+                bytes += expert_size;
+            }
+            run_jobs(jobs);
+        }
+        pref_layer = -1;
+        pref_count = 0;
 
         const int64_t t_read_us = ggml_time_us() - t_start_us;
-        st.bytes     += bytes;
-        st.read_us   += t_read_us;
-        d.st.bytes   += bytes;
-        d.st.read_us += t_read_us;
+        st.bytes        += bytes;
+        st.pref_bytes   += pref_hit_bytes;
+        st.read_us      += t_read_us;
+        d.st.bytes      += bytes;
+        d.st.pref_bytes += pref_hit_bytes;
+        d.st.read_us    += t_read_us;
 
         // the first part synchronized the backend, the later parts can run while it computes
         if (ip == 0) {
             ggml_backend_tensor_set(dst, map, 0, ggml_nbytes(p.slot_map));
+            maybe_start_prefetch(il, graph, ids_n_tokens);
         } else {
             // the next copy synchronizes the backend before it changes the slot map again
             ggml_backend_tensor_set_async(backend, dst, map, 0, ggml_nbytes(p.slot_map));
@@ -1392,6 +2070,11 @@ struct llama_moe_cache::impl {
     // last check, so that the share of the selections of each device gets closer to its target
     // never during a graph, so that all devices plan a layer with the same owners
     void begin_graph() {
+        cancel_prefetch();
+        for (auto & rq : pref_routers) {
+            rq.has_lraw = false;
+        }
+        pref_cur_layer = -1;
         if (!split_expert || !rebalance) {
             return;
         }
@@ -1440,8 +2123,10 @@ struct llama_moe_cache::impl {
             }
             const double mib       = st.bytes/1024.0/1024.0;
             const double mib_local = (st.bytes - st.bytes_server)/1024.0/1024.0;
-            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu, hit rate = %.2f%%, read = %.2f MiB, local %.2f MiB in %.2f s (%.1f MiB/s)\n",
-                name, st.hits, st.misses, 100.0*st.hits/n, mib, mib_local, st.read_us/1e6, st.read_us > 0 ? mib_local/(st.read_us/1e6) : 0.0);
+            const double mib_pref  = st.pref_bytes/1024.0/1024.0;
+            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu, hit rate = %.2f%%, read = %.2f MiB, local %.2f MiB in %.2f s (%.1f MiB/s)%s\n",
+                name, st.hits, st.misses, 100.0*st.hits/n, mib, mib_local, st.read_us/1e6, st.read_us > 0 ? mib_local/(st.read_us/1e6) : 0.0,
+                st.pref_bytes > 0 ? format(", prefetched %.2f MiB (%.1f%%)", mib_pref, mib_local > 0 ? 100.0*mib_pref/mib_local : 0.0).c_str() : "");
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
@@ -1580,7 +2265,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         }
     }
     if (pimpl->buf_host) {
-        res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size + pimpl->staging_mem.size();
+        size_t pref_router_bytes = 0;
+        for (const auto & rq : pimpl->pref_routers) {
+            pref_router_bytes += rq.w_q.size() + rq.w_scale.size() * sizeof(float);
+        }
+        res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size + pimpl->staging_mem.size() + pimpl->pref_mem.size() + pref_router_bytes;
     }
     if (pimpl->staging_buf) {
         res[ggml_backend_buffer_get_type(pimpl->staging_buf.get())] += ggml_backend_buffer_get_size(pimpl->staging_buf.get());

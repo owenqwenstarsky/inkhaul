@@ -63,6 +63,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/mul_mv_mma.metal
     kernels/mul_mm.metal
     kernels/mul_mm_tensor.metal
+    kernels/lm_head_bp1.metal
     kernels/quantize.metal
     kernels/softmax.metal
     kernels/norm.metal
@@ -73,6 +74,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/ssm.metal
     kernels/wkv.metal
     kernels/gated_delta_net.metal
+    kernels/gated_delta_net_tensor.metal
     kernels/solve_tri.metal
     kernels/rope.metal
     kernels/conv.metal
@@ -250,10 +252,19 @@ else()
             VERBATIM
         )
 
+        set(AIR_GDN_TENSOR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/gated_delta_net_tensor_tensor.air")
+        add_custom_command(
+            OUTPUT ${AIR_GDN_TENSOR}
+            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_TENSOR} -DGGML_METAL_HAS_TENSOR -DGGML_METAL_HAS_BF16 -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/gated_delta_net_tensor.metal -o ${AIR_GDN_TENSOR}
+            DEPENDS kernels/gated_delta_net_tensor.metal kernels/common.h ${METALLIB_COMMON} ggml-metal-impl.h
+            COMMENT "Compiling kernels/gated_delta_net_tensor.metal (tensor API)"
+            VERBATIM
+        )
+
         add_custom_command(
             OUTPUT ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
-            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
-            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR}
+            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
+            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR}
             COMMENT "Linking tensor API Metal kernels into ggml-tensor.metallib"
         )
 

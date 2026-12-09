@@ -1191,6 +1191,85 @@ static bool ggml_metal_fusion_check_mul_mat_scale(
     return !ggml_metal_fusion_overlap(mul, s);
 }
 
+// MUL_MAT(q8_0) + RESHAPE(s) + DSV4_HC_PRE gated (hc = 4): compute gate dot products and stream-gated mean in one kernel
+static bool ggml_metal_fusion_check_mul_mat_hc_pre(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const int n_raw = (int) fusion->ops_all.size();
+
+    const ggml_tensor * mm = nodes[0];
+    const ggml_tensor * hc = nodes[1];
+
+    const int raw_start = node_idxs[idx];
+    if (raw_start + n_raw > gf->n_nodes || gf->nodes[raw_start] != mm || gf->nodes[raw_start + n_raw - 1] != hc) {
+        return false;
+    }
+    for (int k = 0; k < n_raw; ++k) {
+        if (gf->nodes[raw_start + k]->op != fusion->ops_all[k]) {
+            return false;
+        }
+    }
+
+    if (mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32 ||
+        mm->type != GGML_TYPE_F32 || hc->type != GGML_TYPE_F32 ||
+        ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+
+    // must be gated DSV4_HC_PRE with hc = 4
+    if (ggml_get_op_params_i32(hc, 1) == 0 || !hc->src[0] || !hc->src[1]) {
+        return false;
+    }
+    const ggml_tensor * x = hc->src[0];
+    const ggml_tensor * g = hc->src[1];
+    if (x->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || g->src[0] != mm) {
+        return false;
+    }
+    if (x->ne[1] != 4 || g->ne[1] != 4 || x->ne[0] != g->ne[0] || x->ne[0] * 4 != mm->src[0]->ne[1]) {
+        return false;
+    }
+    if ((mm->src[0]->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0)) != 0 || mm->src[0]->ne[2] != 1 || mm->src[0]->ne[3] != 1) {
+        return false;
+    }
+
+    // single-token decode path
+    if (mm->src[1]->ne[1] != 1 || mm->src[1]->ne[2] != 1 || mm->src[1]->ne[3] != 1 ||
+        x->ne[2] != 1 || x->ne[3] != 1 || g->ne[2] != 1 || g->ne[3] != 1 ||
+        hc->ne[0] != x->ne[0] || hc->ne[1] != 1 || hc->ne[2] != 1 || hc->ne[3] != 1) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(mm->src[0]) || !ggml_is_contiguous(mm->src[1]) ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(hc)) {
+        return false;
+    }
+
+    int raw[GGML_METAL_FUSION_MAX_RAW];
+    for (int k = 0; k < n_raw; ++k) {
+        raw[k] = raw_start + k;
+    }
+    const int out = raw_start + n_raw - 1;
+    if (!ggml_can_fuse_subgraph_ext(gf, raw, n_raw, fusion->ops_all.data(), &out, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    if (ggml_metal_op_mul_mat_use_mma(mm)) {
+        return false;
+    }
+
+    return !ggml_metal_fusion_overlap(hc, mm->src[0]) &&
+           !ggml_metal_fusion_overlap(hc, mm->src[1]) &&
+           !ggml_metal_fusion_overlap(hc, x);
+}
+
 // (MUL by a row of channel scales +) L2_NORM + SCALE (+ MUL by one value per row): the clip of the row norm (see clip in
 // models/inkling2.cpp); the generic chain checks make each node read the one before it, all in one shape
 static bool ggml_metal_fusion_check_l2_norm_clip(
@@ -1408,6 +1487,8 @@ static const std::vector<ggml_op> ops_soft_max_concat_reshape = { GGML_OP_CONCAT
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_scale = { GGML_OP_MUL_MAT, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_mul_mat_hc_pre_2r = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+static const std::vector<ggml_op> ops_mul_mat_hc_pre_1r = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -1475,6 +1556,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
     { GGML_METAL_FUSION_MUL_MAT_SCALE, ops_mul_mat_scale, {}, false, ggml_metal_fusion_check_mul_mat_scale },
+    { GGML_METAL_FUSION_MUL_MAT_HC_PRE, ops_mul_mat_hc_pre_2r, {}, true, ggml_metal_fusion_check_mul_mat_hc_pre },
+    { GGML_METAL_FUSION_MUL_MAT_HC_PRE, ops_mul_mat_hc_pre_1r, {}, true, ggml_metal_fusion_check_mul_mat_hc_pre },
 };
 
 // ---- alloc deps -----------------------------------------------------------
