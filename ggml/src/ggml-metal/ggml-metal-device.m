@@ -146,6 +146,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(SSM,             ssm)            \
     X(WKV,             wkv)            \
     X(GATED_DELTA_NET, gated_delta_net)\
+    X(GATED_DELTA_NET_TENSOR, gated_delta_net_tensor) \
     X(SOLVE_TRI,       solve_tri)      \
     X(ROPE,            rope)           \
     X(CONV,            conv)           \

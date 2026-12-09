@@ -321,13 +321,15 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_argmax_extra(tensor);
             } break;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                res += ggml_metal_op_gated_delta_net_extra(tensor, ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context));
+            } break;
         default:
             break;
     }
 
     return res;
-
-    GGML_UNUSED(buft);
 }
 
 // default (shared) buffer type

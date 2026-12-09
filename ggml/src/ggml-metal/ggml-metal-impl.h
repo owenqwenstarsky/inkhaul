@@ -19,6 +19,11 @@
 
 #define N_SG_CONV_2D 4
 
+// threadgroup memory, in floats, of the chunked (WY) gated delta net kernels
+#define GGML_METAL_GDN_WY_SMEM      (32*128 + 3*32*32 + 3*32)
+#define GGML_METAL_GDN_WY_PREP_SMEM (32*32 + 2*16*16 + 4*32)
+#define GGML_METAL_GDN_WY_SCAN_SMEM (32*128 + 32*33 + 4*32)
+
 // kernel parameters for mat-vec threadgroups
 //
 // N_R0: number of src0 rows to process per simdgroup

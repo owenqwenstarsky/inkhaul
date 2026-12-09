@@ -56,6 +56,8 @@ size_t ggml_metal_op_top_k_extra(const struct ggml_tensor * op);
 
 size_t ggml_metal_op_conv_2d_extra_tmp(const struct ggml_tensor * op);
 
+size_t ggml_metal_op_gated_delta_net_extra(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
+
 int ggml_metal_op_concat            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_repeat            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_acc               (ggml_metal_op_t ctx, int idx);
