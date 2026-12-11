@@ -228,8 +228,8 @@ def report_batch_curve(hdr: TraceHeader, records: List[TraceRecord], batch_sizes
 
     n_expert = hdr.groups[0].n_expert if hdr.groups else 0
     k = hdr.n_expert_used
-    print(f"Batch amortization curve (decode steps, n_expert={n_expert}, top_k={k}):")
-    print(f"{'B':>4}  {'Empirical/layer':>16}  {'Empirical/tok':>14}  {'Uniform/tok':>12}  {'Reuse gain':>10}")
+    print(f"Batch amortization curve (decode steps, n_expert={n_expert}, top_k={k}):")  # noqa: NP100
+    print(f"{'B':>4}  {'Empirical/layer':>16}  {'Empirical/tok':>14}  {'Uniform/tok':>12}  {'Reuse gain':>10}")  # noqa: NP100
     for b in batch_sizes:
         total_distinct = 0
         total_groups = 0
@@ -247,7 +247,7 @@ def report_batch_curve(hdr: TraceHeader, records: List[TraceRecord], batch_sizes
         emp_tok = emp_layer / b
         unif_tok = (n_expert * (1.0 - math.pow(1.0 - k / n_expert, b)) / b) if n_expert > 0 else 0.0
         gain = (k / emp_tok) if emp_tok > 0 else 1.0
-        print(f"{b:4d}  {emp_layer:16.2f}  {emp_tok:14.2f}  {unif_tok:12.2f}  {gain:9.2f}x")
+        print(f"{b:4d}  {emp_layer:16.2f}  {emp_tok:14.2f}  {unif_tok:12.2f}  {gain:9.2f}x")  # noqa: NP100
 
 
 def report_cache_sim(hdr: TraceHeader, records: List[TraceRecord], budget_mib: int) -> None:
@@ -287,7 +287,7 @@ def report_cache_sim(hdr: TraceHeader, records: List[TraceRecord], budget_mib: i
                 pre_bytes += m * ebytes
         dec_rate = 100.0 * dec_hits / max(1, dec_hits + dec_misses)
         pre_rate = 100.0 * pre_hits / max(1, pre_hits + pre_misses)
-        print(
+        print(  # noqa: NP100
             f"  [{budget_mib:5d} MiB | {label:17s}] "
             f"decode hit={dec_rate:6.2f}% ({dec_bytes / (1024 * 1024):8.1f} MiB) | "
             f"prefill hit={pre_rate:6.2f}% ({pre_bytes / (1024 * 1024):8.1f} MiB)"
@@ -314,12 +314,12 @@ def main() -> int:
     args = parser.parse_args()
 
     hdr, records = read_trace(args.trace)
-    print(
+    print(  # noqa: NP100
         f"Loaded trace: layers={hdr.n_layer}, n_expert_used={hdr.n_expert_used}, "
         f"groups={len(hdr.groups)}, records={len(records)}"
     )
     report_batch_curve(hdr, records, args.batches)
-    print("\nCache policy comparison:")
+    print("\nCache policy comparison:")  # noqa: NP100
     for mib in args.sizes_mib:
         report_cache_sim(hdr, records, mib)
     return 0
