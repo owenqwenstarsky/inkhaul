@@ -2003,6 +2003,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-disk-dir"}, "DIR",
+        "directory for disk-backed prompt cache tier (disabled by default)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_dir = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-mib"}, "N",
+        string_format("maximum disk prompt cache size in MiB when --cache-disk-dir is set (default: %d, -1 - no limit, 0 - disable)", params.cache_disk_mib),
+        [](common_params & params, int value) {
+            params.cache_disk_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
@@ -2018,6 +2032,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_idle_slots = value;
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-thinking-bridge"},
+        {"--no-cache-thinking-bridge"},
+        "restore server-generated reasoning_content and tool_calls ordering when stripped by client (default: enabled)",
+        [](common_params & params, bool value) {
+            params.cache_thinking_bridge = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_THINKING_BRIDGE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
@@ -4093,6 +4115,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sampling.reasoning_budget_message = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
+    add_opt(common_arg(
+        {"--reasoning-spiral-limit"}, "N",
+        "opt-in spiral detector inside reasoning blocks: force end after a 12-token span repeats N times in the rolling window (0 = disabled, default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0 || value == 1) {
+                throw std::invalid_argument("reasoning-spiral-limit must be 0 (disabled) or >= 2");
+            }
+            params.sampling.reasoning_spiral_limit = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_SPIRAL_LIMIT"));
     add_opt(common_arg(
         {"--reasoning-preserve"},
         {"--no-reasoning-preserve"},

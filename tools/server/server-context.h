@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server-http.h"
+#include "server-chat.h"
 #include "server-task.h"
 #include "server-queue.h"
 
@@ -154,7 +155,8 @@ private:
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session = {});
+            const common_chat_session & chat_session = {},
+            const std::string & thinking_prefix_hash = "");
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
@@ -182,4 +184,6 @@ private:
     bool           should_reset_buckets = false;
     // call right before sleep to update the cached responses
     void update_cached_responses(bool is_sleeping);
+
+    server_thinking_bridge thinking_bridge;
 };

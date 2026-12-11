@@ -29,9 +29,10 @@ enum common_reasoning_budget_state {
 //   vocab          - vocabulary (used for UTF-8 boundary detection; can be nullptr)
 //   start_seqs     - token sequences, any of which activates counting
 //   end_seqs       - token sequences, any of which naturally deactivates
-//   forced_tokens  - token sequence forced when budget expires
-//   budget         - max tokens allowed in the reasoning block
-//   initial_state  - initial state
+//   forced_tokens       - token sequence forced when budget expires or spiral is detected
+//   budget              - max tokens allowed in the reasoning block
+//   initial_state       - initial state
+//   spiral_repeat_limit - opt-in spiral detector: 0 = disabled, >= 2 = force end after a 12-token n-gram repeats this many times in the rolling window
 //
 struct llama_sampler * common_reasoning_budget_init(
         const struct llama_vocab        * vocab,
@@ -39,7 +40,8 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
+        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE,
+        int32_t                           spiral_repeat_limit = 0);
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
 

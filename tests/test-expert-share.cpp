@@ -1,6 +1,7 @@
 // the experts of each device with LLAMA_SPLIT_MODE_EXPERT, see src/llama-expert-share.h
 
 #include "../src/llama-expert-share.h"
+#include "../src/llama-moe-cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -280,6 +281,74 @@ int main() {
             thrown = true;
         }
         check(thrown, "invalid shares throw");
+    }
+
+    // ephemeral prefill tier in llama_moe_cache_lru
+    {
+        const int32_t n_layer  = 2;
+        const int32_t n_expert = 16;
+        const int32_t n_slots  = 20; // > n_expert so prefill ring leaves decode headroom
+
+        llama_moe_cache_lru lru;
+        lru.init(n_layer, n_expert, n_slots);
+        std::vector<std::vector<int32_t>> maps(n_layer, std::vector<int32_t>(n_expert, lru.empty));
+        for (int32_t il = 0; il < n_layer; ++il) {
+            lru.slot_map[il] = maps[il].data();
+        }
+
+        std::vector<llama_moe_cache_lru::fill> fills;
+        size_t n_hit = 0;
+
+        // Warm 4 hot decode experts (0..3) in layer 0 over 4 decode steps
+        const int32_t hot_ids[4] = { 0, 1, 2, 3 };
+        for (int step = 0; step < 4; ++step) {
+            check(lru.plan(0, hot_ids, 4, 1, true, fills, n_hit), "decode warm succeeds");
+        }
+        check(lru.clock[0] == 4, "decode advances clock");
+        for (int32_t e : hot_ids) {
+            check(maps[0][e] < n_slots, "hot expert cached");
+            check(lru.list_of[maps[0][e]] < llama_moe_cache_lru::n_class, "hot expert in CRF list");
+        }
+
+        // Run a large prefill (n_tokens = 64 > 8) touching all 16 experts in layer 0
+        std::vector<int32_t> prefill_ids;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            prefill_ids.push_back(e);
+        }
+        check(lru.plan(0, prefill_ids.data(), prefill_ids.size(), 64, true, fills, n_hit), "prefill layer 0 succeeds");
+        check(lru.clock[0] == 4, "prefill does not advance clock");
+        check(n_hit == 4, "prefill hits hot decode experts");
+        check(fills.size() == 12, "prefill fills 12 missing experts");
+        for (const auto & f : fills) {
+            check(lru.list_of[f.slot] == llama_moe_cache_lru::ephemeral_list, "prefill miss placed in ephemeral list");
+            check(lru.crf[lru.make_key(0, f.expert)] == 0.0f, "prefill miss does not bump CRF");
+        }
+
+        // Prefill layer 1 with 12 experts -> must evict ephemeral slots before touching hot decode experts of layer 0
+        std::vector<int32_t> prefill_l1(12);
+        for (int32_t e = 0; e < 12; ++e) {
+            prefill_l1[e] = e;
+        }
+        check(lru.plan(1, prefill_l1.data(), prefill_l1.size(), 64, true, fills, n_hit), "prefill layer 1 succeeds");
+        check(lru.clock[1] == 0, "prefill layer 1 does not advance clock");
+        for (int32_t e : hot_ids) {
+            check(maps[0][e] < n_slots, "hot decode expert survives prefill eviction");
+        }
+
+        // Decode hit on an ephemeral slot promotes it into CRF list cleanly (no log2(0) UB)
+        const int32_t promote_id[1] = { 0 };
+        check(maps[1][0] < n_slots && lru.list_of[maps[1][0]] == llama_moe_cache_lru::ephemeral_list, "layer 1 expert 0 starts ephemeral");
+        check(lru.plan(1, promote_id, 1, 1, true, fills, n_hit), "decode hit on ephemeral succeeds");
+        check(n_hit == 1, "ephemeral slot counted as decode hit");
+        check(lru.list_of[maps[1][0]] < llama_moe_cache_lru::n_class, "decode hit promotes ephemeral to CRF list");
+        check(lru.clock[1] == 1, "decode advances layer 1 clock");
+
+        // Dropping an ephemeral slot returns it to unused list 0 head and victim() picks it first
+        const int32_t dropped_slot = maps[1][1];
+        check(dropped_slot < n_slots && lru.list_of[dropped_slot] == llama_moe_cache_lru::ephemeral_list, "layer 1 expert 1 is ephemeral");
+        lru.drop(1, 1);
+        check(maps[1][1] == lru.empty, "dropped expert unmapped");
+        check(lru.victim(1) == dropped_slot, "victim prioritizes unused slot ahead of ephemeral");
     }
 
     if (n_fail > 0) {

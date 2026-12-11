@@ -51,6 +51,9 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    // make room for one new checkpoint: thin close older checkpoints first, then evict oldest non-pinned checkpoint
+    void prune_checkpoints(int id_task, int32_t max_checkpoints, int32_t min_step);
 };
 
 struct server_prompt_data {
@@ -77,21 +80,47 @@ struct server_prompt_cache_state {
     }
 };
 
+struct server_prompt_cache_disk_entry {
+    server_tokens tokens;
+    std::vector<common_adapter_lora_info> lora;
+    std::string filepath;
+    size_t file_size      = 0;
+    size_t payload_offset = 0;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        this->ram_disabled = (limit_size_mib == 0);
     }
 
-    std::list<server_prompt_cache_state> states;
+    ~server_prompt_cache();
 
-    // in bytes, 0 = no limit
+    std::list<server_prompt_cache_state>      states;
+    std::list<server_prompt_cache_disk_entry> disk_entries;
+
+    // in bytes, 0 = no limit (unless ram_disabled is true)
     size_t limit_size = 0;
+    bool   ram_disabled = false;
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // optional disk tier (disabled when disk_dir is empty)
+    std::string disk_dir;
+    std::string disk_model_key;
+    size_t      limit_disk_size = 0; // in bytes, 0 = no limit
+    bool        disk_enabled    = false;
+
+    void init_disk(const std::string & dir, int32_t limit_disk_mib, const std::string & model_key);
+
+    // flush all RAM entries to disk (used on shutdown so sessions survive restarts)
+    void flush_to_disk();
+
     size_t size() const;
+
+    size_t disk_size() const;
 
     size_t n_tokens() const;
 
@@ -102,12 +131,22 @@ struct server_prompt_cache {
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
     std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
 
+    std::list<server_prompt_cache_disk_entry>::const_iterator find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_out, float & f_sim_out) const;
+
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
-    // restore the result of find_better into the slot `id_slot`
+    // restore the result of find_better (from RAM or disk) into the slot `id_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
+    // disk tier helpers exposed for unit testing
+    bool spill_state_to_disk(const server_prompt_cache_state & state);
+    bool read_disk_entry(const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & out) const;
+
     void update();
+
+private:
+    void evict_disk_to_limit(size_t extra_bytes);
+    void remove_disk_entry(std::list<server_prompt_cache_disk_entry>::iterator it);
 };
 
 // what the scheduler needs to know about a slot

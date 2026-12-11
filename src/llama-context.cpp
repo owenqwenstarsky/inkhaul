@@ -3841,6 +3841,13 @@ llama_perf_context_data llama_context::perf_get_data() const {
     return data;
 }
 
+llama_perf_moe_cache_data llama_context::perf_get_moe_cache_data() const {
+    if (moe_cache == nullptr) {
+        return {};
+    }
+    return moe_cache->get_stats();
+}
+
 void llama_context::perf_reset() {
     t_start_us  = ggml_time_us();
     t_eval_us   = n_eval = 0;
@@ -4814,6 +4821,13 @@ void llama_perf_context_print(const llama_context * ctx) {
 
 void llama_perf_context_reset(llama_context * ctx) {
     ctx->perf_reset();
+}
+
+llama_perf_moe_cache_data llama_perf_moe_cache(const llama_context * ctx) {
+    if (ctx == nullptr) {
+        return {};
+    }
+    return ctx->perf_get_moe_cache_data();
 }
 
 //
