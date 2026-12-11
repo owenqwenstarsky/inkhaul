@@ -19,6 +19,19 @@
 
 #define N_SG_CONV_2D 4
 
+// threadgroup memory, in floats, of the chunked (WY) gated delta net kernels
+#define GGML_METAL_GDN_WY_SMEM      (32*128 + 3*32*32 + 3*32)
+#define GGML_METAL_GDN_WY_PREP_SMEM (32*32 + 2*16*16 + 4*32)
+#define GGML_METAL_GDN_WY_SCAN_SMEM (32*128 + 32*33 + 4*32)
+
+// the lossy LM head (GGML_METAL_LM_HEAD_SKETCH): limits of the weight shape and the shortlist, and the bytes of scratch after dst
+#define GGML_METAL_LM_HEAD_SKETCH_BINS     1024
+#define GGML_METAL_LM_HEAD_SKETCH_MAX_BLKS 64   // rows of at most 64*256 elements
+#define GGML_METAL_LM_HEAD_SKETCH_MAX_TOPK 4096
+#define GGML_METAL_LM_HEAD_SKETCH_MAX_K    (GGML_METAL_LM_HEAD_SKETCH_MAX_TOPK + 1024)
+#define GGML_METAL_LM_HEAD_SKETCH_SCRATCH  40960
+#define GGML_METAL_LM_HEAD_SKETCH_HDR      256  // bytes before the sign bits of the sketch
+
 // kernel parameters for mat-vec threadgroups
 //
 // N_R0: number of src0 rows to process per simdgroup
@@ -1500,6 +1513,13 @@ typedef struct {
 } ggml_metal_kargs_dsv4_hc_comb;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  n_embd;
+    uint64_t nb01;
+    float    scale;
+} ggml_metal_kargs_mul_mv_hc_pre;
+
+typedef struct {
     int32_t  n_embd;
     int32_t  n_tokens;
     uint64_t nb_x0;
@@ -1587,5 +1607,14 @@ typedef struct {
 typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    uint64_t scales_offs; // of the sketch
+    int32_t  topk;        // rows to compute exactly
+    int32_t  k_max;       // at most this many when the cut bin is large
+} ggml_metal_kargs_lm_head_sketch;
 
 #endif // GGML_METAL_IMPL

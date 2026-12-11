@@ -4547,6 +4547,39 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 }
 #endif
 
+struct mmid_row_mapping {
+    int32_t i1;
+    int32_t i2;
+};
+
+struct mmid_rpk_expert {
+    int32_t cur_a;
+    int32_t cne1;
+    int32_t row_off;
+    int32_t n_g4;
+    int32_t rem;
+    int32_t g4_off;
+    int32_t rem_off;
+    int32_t tile_cols;
+    int32_t n_col_tiles;
+    int32_t n_rtiles;
+    int32_t tile_off;
+};
+
+struct mmid_rpk_hdr {
+    int32_t n_active;
+    int32_t total_g4;
+    int32_t total_rem;
+    int32_t total_tiles;
+    int32_t use_packed_q;
+};
+
+static inline void * repack_incr_ptr_aligned(void ** p, size_t size, size_t align) {
+    void * ptr = (void *) GGML_PAD((uintptr_t) (*p), align);
+    *p = (void *) ((char *) ptr + size);
+    return ptr;
+}
+
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
@@ -4554,7 +4587,7 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
         // not realy a GGML_TYPE_Q8_0 but same size.
         switch (op->op) {
             case GGML_OP_MUL_MAT:
@@ -4564,16 +4597,43 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 }
             case GGML_OP_MUL_MAT_ID:
                 {
-                    size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
-                    size = GGML_PAD(size, sizeof(int64_t)); // + padding for next block.
-
-                    const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
-                    const int64_t ne12 = op->src[1]->ne[2]; // n_tokens
-
-                    const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
-
-                    size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
-
+                    const int64_t n_as  = op->src[0]->ne[2];
+                    const int64_t ne10  = op->src[1]->ne[0];
+                    const int64_t ne11  = op->src[1]->ne[1];
+                    const int64_t ne12  = op->src[1]->ne[2];
+                    const int64_t n_ids = op->src[2]->ne[0];
+                    const int64_t n_id1 = op->src[2]->ne[1];
+                    if (n_as < 0 || ne10 < 0 || ne11 < 0 || ne12 < 0 || n_ids < 0 || n_id1 < 0) {
+                        return false;
+                    }
+                    if (n_id1 > 0 && (size_t) n_ids > SIZE_MAX / (size_t) n_id1) {
+                        return false;
+                    }
+                    if (ne12 > 0 && (size_t) ne11 > SIZE_MAX / (size_t) ne12) {
+                        return false;
+                    }
+                    const size_t total_routed = (size_t) n_ids * (size_t) n_id1;
+                    const size_t src1_rows    = (size_t) ne11 * (size_t) ne12;
+                    const size_t n_q_rows     = MAX(src1_rows, total_routed);
+                    const size_t nbw1         = ggml_row_size(PARAM_TYPE, ne10);
+                    if (nbw1 > 0 && n_q_rows > SIZE_MAX / nbw1) {
+                        return false;
+                    }
+                    const size_t nt = (size_t) MAX(n_threads, 1);
+                    size_t gather_bytes = 0;
+                    if (total_routed >= 4 && ne10 > 0) {
+                        const size_t per_thread = (size_t) ne10 * 4 * sizeof(float);
+                        if (per_thread / (4 * sizeof(float)) != (size_t) ne10 || nt > SIZE_MAX / per_thread) {
+                            return false;
+                        }
+                        gather_bytes = nt * per_thread + 64;
+                    }
+                    size = n_q_rows * nbw1 + 64;
+                    size += sizeof(mmid_rpk_hdr) + 64;
+                    size += (size_t) n_as * sizeof(int64_t) + 64;
+                    size += total_routed * sizeof(mmid_row_mapping) + 64;
+                    size += (size_t) n_as * sizeof(mmid_rpk_expert) + 64;
+                    size += gather_bytes;
                     return true;
                 }
             default:
@@ -4596,6 +4656,81 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 break;
         }
         return false;
+    }
+
+    bool supports_mul_mat_siblings() const override {
+        return true;
+    }
+
+    bool compute_forward_mul_mat_siblings(struct ggml_compute_params * params, struct ggml_tensor ** ops, int n_ops) override {
+        if (n_ops < 2 || n_ops > 4) {
+            return false;
+        }
+        const ggml_tensor * src1 = ops[0]->src[1];
+        const int64_t ne10 = src1->ne[0];
+        const int64_t ne11 = src1->ne[1];
+        const size_t  nb11 = src1->nb[1];
+
+        char *       wdata = static_cast<char *>(params->wdata);
+        const size_t nbw1  = ggml_row_size(PARAM_TYPE, ne10);
+        GGML_ASSERT(params->wsize >= nbw1 * (size_t) ne11);
+
+        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(PARAM_TYPE)->from_float;
+
+        // quantize shared src1 once for all sibling projections
+        const int64_t n_groups4 = ne11 / 4;
+        if (n_groups4 > 0) {
+            int32_t g0 = 0, g1 = 0;
+            ggml_work_split_range(params, (int32_t) n_groups4, 1, GGML_WORK_PROFILE_MEM, &g0, &g1);
+            for (int64_t g = g0; g < g1; ++g) {
+                const int64_t i11 = g * 4;
+                ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>(
+                    (const float *)((const char *) src1->data + i11 * nb11),
+                    (void *)(wdata + i11 * nbw1), 4, ne10);
+            }
+        }
+
+        const int64_t rem4 = ne11 % 4;
+        if (rem4 > 0) {
+            const int64_t i11_base = n_groups4 * 4;
+            int32_t r0 = 0, r1 = 0;
+            ggml_work_split_range(params, (int32_t) rem4, 1, GGML_WORK_PROFILE_MEM, &r0, &r1);
+            for (int64_t r = r0; r < r1; ++r) {
+                const int64_t i11 = i11_base + r;
+                from_float((const float *)((const char *) src1->data + i11 * nb11),
+                           (void *)(wdata + i11 * nbw1), ne10);
+            }
+        }
+
+        ggml_barrier(params->threadpool);
+
+        int32_t row_off[5];
+        row_off[0] = 0;
+        for (int j = 0; j < n_ops; ++j) {
+            row_off[j + 1] = row_off[j] + (int32_t) ops[j]->ne[0];
+        }
+        const int32_t total_nr0 = row_off[n_ops];
+
+        const enum ggml_work_profile profile = (ne11 >= 4) ? GGML_WORK_PROFILE_COMPUTE : GGML_WORK_PROFILE_MEM;
+        const int32_t align      = (int32_t) NB_COLS;
+        const int32_t min_tile   = MAX(align, 16);
+        const int32_t local_step = (ne11 >= 4) ? MAX(min_tile, 32) : MAX(min_tile, 64);
+
+        struct ggml_work_split_ctx wctx;
+        ggml_work_split_begin(&wctx, params, total_nr0, align, min_tile, local_step, profile);
+
+        int32_t g0 = 0, g1 = 0;
+        while (ggml_work_split_next(&wctx, &g0, &g1)) {
+            for (int j = 0; j < n_ops; ++j) {
+                const int32_t s_lo = MAX(g0, row_off[j]);
+                const int32_t s_hi = MIN(g1, row_off[j + 1]);
+                if (s_lo < s_hi) {
+                    forward_mul_mat_one_chunk(params, ops[j], s_lo - row_off[j], s_hi - row_off[j], 0, ne11);
+                }
+            }
+        }
+        ggml_work_split_end(&wctx);
+        return true;
     }
 
     void forward_mul_mat_one_chunk(ggml_compute_params * params,
@@ -4654,9 +4789,6 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         GGML_TENSOR_BINARY_OP_LOCALS
 
-        const int ith = params->ith;
-        const int nth = params->nth;
-
         GGML_ASSERT(ne0 == ne01);
         GGML_ASSERT(ne1 == ne11);
         GGML_ASSERT(ne2 == ne12);
@@ -4687,96 +4819,81 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(PARAM_TYPE)->from_float;
 
-        // INFO: Quantization is done in planes to avoid extra complexity in chunking.
-        // Flattening dimensions not multiple of INTER_SIZE would require extra handling depending on how
-        // the planes are broadcast.
-        for (int64_t i12 = 0; i12 < ne12; i12++) {
-            char * data_ptr  = (char *) src1->data + i12 * nb12;
-            char * wdata_ptr = wdata + i12 * nbw2;
-
-            for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
+        const int64_t n_groups4 = ne11 / 4;
+        const int64_t total_g4  = ne12 * n_groups4;
+        if (total_g4 > 0) {
+            int32_t g0 = 0, g1 = 0;
+            ggml_work_split_range(params, (int32_t) total_g4, 1, GGML_WORK_PROFILE_MEM, &g0, &g1);
+            for (int64_t g = g0; g < g1; ++g) {
+                const int64_t i12 = g / n_groups4;
+                const int64_t i11 = (g - i12 * n_groups4) * 4;
+                char * data_ptr  = (char *) src1->data + i12 * nb12;
+                char * wdata_ptr = wdata + i12 * nbw2;
                 ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
                                                             (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
             }
+        }
 
-            const int64_t i11_processed = ne11 - ne11 % 4;
-            for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
+        const int64_t rem4      = ne11 % 4;
+        const int64_t total_rem = ne12 * rem4;
+        if (total_rem > 0) {
+            const int64_t i11_base = n_groups4 * 4;
+            int32_t r0 = 0, r1 = 0;
+            ggml_work_split_range(params, (int32_t) total_rem, 1, GGML_WORK_PROFILE_MEM, &r0, &r1);
+            for (int64_t r = r0; r < r1; ++r) {
+                const int64_t i12 = r / rem4;
+                const int64_t i11 = i11_base + (r - i12 * rem4);
+                char * data_ptr  = (char *) src1->data + i12 * nb12;
+                char * wdata_ptr = wdata + i12 * nbw2;
                 from_float((float *) (data_ptr + i11 * nb11), (void *) (wdata_ptr + i11 * nbw1), ne10);
             }
         }
 
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
-
-        // 4x chunks per thread
-        const int64_t nr0 = ggml_nrows(op->src[0]);
-
-        int     nth_scaled  = nth * 4;
-        int64_t chunk_size0 = (nr0 + nth_scaled - 1) / nth_scaled;
-        int64_t nchunk0     = (nr0 + chunk_size0 - 1) / chunk_size0;
-
-        // src1 is chunked only by full planes.
-        // When we flatten we need to address dimensions not multiple of the q8 INTER_SIZE
-        // to route them thorugh GEMV.
-        // nchunk1 = ne12 also avoids messing the chunking for models with no 3d tensors
-        // to avoid affecting their performance
-        int64_t nchunk1 = ne12;
-
-        // Ensure minimum chunk size to avoid alignment issues with high thread counts
-        // Minimum chunk size should be at least NB_COLS to prevent overlapping chunks after alignment
-        const int64_t min_chunk_size = NB_COLS;
-        if (nchunk0 > 0 && (nr0 / nchunk0) < min_chunk_size && nr0 >= min_chunk_size) {
-            nchunk0 = (nr0 + min_chunk_size - 1) / min_chunk_size;
-        }
-
-        int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-        // Only increase nchunk0 to nth if it won't make chunks too small
-        if (nth == 1 || ((nchunk0 < nth || disable_chunking) && (nr0 + nth - 1) / nth >= min_chunk_size)) {
-            nchunk0 = nth;
-            dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-        }
-
-        // Ensure nchunk doesn't exceed the number of rows divided by minimum chunk size
-        // This prevents creating too many tiny chunks that could overlap after alignment
-        const int64_t max_nchunk = (nr0 + min_chunk_size - 1) / min_chunk_size;
-        nchunk0                  = MIN(nchunk0, max_nchunk);
-
-        if (ith == 0) {
-            // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-            ggml_threadpool_chunk_set(params->threadpool, nth);
-        }
-
         ggml_barrier(params->threadpool);
 
-        // The first chunk comes from our thread_id, the rest will get auto-assigned.
-        int current_chunk = ith;
+        const int64_t nr0 = ggml_nrows(op->src[0]);
+        const enum ggml_work_profile profile = (ne11 >= 4) ? GGML_WORK_PROFILE_COMPUTE : GGML_WORK_PROFILE_MEM;
+        const int32_t align = (int32_t) NB_COLS;
 
-        while (current_chunk < nchunk0 * nchunk1) {
-            const int64_t ith0 = current_chunk % nchunk0;
-            const int64_t ith1 = current_chunk / nchunk0;
+        if (ne12 == 1) {
+            const int32_t min_tile   = MAX(align, 16);
+            const int32_t local_step = (ne11 >= 4) ? MAX(min_tile, 32) : MAX(min_tile, 64);
 
-            int64_t src0_start = dr0 * ith0;
-            int64_t src0_end   = MIN(src0_start + dr0, nr0);
+            struct ggml_work_split_ctx wctx;
+            ggml_work_split_begin(&wctx, params, (int32_t) nr0, align, min_tile, local_step, profile);
 
-            // full-plane range for src1
-            int64_t src1_start = ith1 * ne11;
-            int64_t src1_end = (ith1 + 1) * ne11;
-
-            // Align boundaries to NB_COLS - round up to ensure all data is included
-            // The chunk size limiting above ensures chunks are large enough to prevent overlaps
-            src0_start = (src0_start % NB_COLS) ? src0_start + NB_COLS - (src0_start % NB_COLS) : src0_start;
-            src0_end   = (src0_end % NB_COLS) ? src0_end + NB_COLS - (src0_end % NB_COLS) : src0_end;
-            src0_end   = MIN(src0_end, ne01);
-
-            // Make sure current plane is the last one before exiting
-            if (src0_start >= src0_end) {
-                current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
-                continue;
+            int32_t src0_start = 0, src0_end = 0;
+            while (ggml_work_split_next(&wctx, &src0_start, &src0_end)) {
+                if (src0_start < src0_end) {
+                    forward_mul_mat_one_chunk(params, dst, src0_start, src0_end, 0, ne11);
+                }
             }
+            ggml_work_split_end(&wctx);
+        } else {
+            const int64_t tile_cols   = MAX(align, 32);
+            const int64_t n_col_tiles = (nr0 + tile_cols - 1) / tile_cols;
+            const int32_t total_tiles = (int32_t) (n_col_tiles * ne12);
 
-            forward_mul_mat_one_chunk(params, dst, src0_start, src0_end, src1_start, src1_end);
+            struct ggml_work_split_ctx wctx;
+            ggml_work_split_begin(&wctx, params, total_tiles, 1, 1, 1, profile);
 
-            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+            int32_t t0 = 0, t1 = 0;
+            while (ggml_work_split_next(&wctx, &t0, &t1)) {
+                for (int32_t t = t0; t < t1; ++t) {
+                    const int64_t ith0 = t % n_col_tiles;
+                    const int64_t ith1 = t / n_col_tiles;
+
+                    const int64_t src0_start = ith0 * tile_cols;
+                    const int64_t src0_end   = MIN(src0_start + tile_cols, ne01);
+                    const int64_t src1_start = ith1 * ne11;
+                    const int64_t src1_end   = (ith1 + 1) * ne11;
+
+                    if (src0_start < src0_end) {
+                        forward_mul_mat_one_chunk(params, dst, src0_start, src0_end, src1_start, src1_end);
+                    }
+                }
+            }
+            ggml_work_split_end(&wctx);
         }
     }
 
@@ -4789,7 +4906,6 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         GGML_TENSOR_BINARY_OP_LOCALS
 
         const int ith = params->ith;
-        const int nth = params->nth;
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(PARAM_TYPE)->from_float;
 
@@ -4809,113 +4925,273 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        // row groups
-        const int n_ids = ids->ne[0]; // n_expert_used
-        const int n_as  = ne02;       // n_expert
+        const int64_t n_ids        = ids->ne[0]; // n_expert_used
+        const int64_t n_as         = ne02;       // n_expert
+        const int64_t total_routed = n_ids * ids->ne[1];
+        const int64_t src1_rows    = ne11 * ne12;
+        const int64_t n_q_rows     = MAX(src1_rows, total_routed);
 
         const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
-        const size_t nbw2 = nbw1*ne11;
-        const size_t nbw3 = nbw2*ne12;
+        const size_t nbw2 = nbw1 * ne11;
 
-        struct mmid_row_mapping {
-            int32_t i1;
-            int32_t i2;
-        };
+        void * wdata_cur = params->wdata;
+        char * q_buf = (char *) repack_incr_ptr_aligned(&wdata_cur, (size_t) n_q_rows * nbw1, 64);
+        mmid_rpk_hdr * hdr = (mmid_rpk_hdr *) repack_incr_ptr_aligned(&wdata_cur, sizeof(mmid_rpk_hdr), 64);
+        int64_t * matrix_row_counts = (int64_t *) repack_incr_ptr_aligned(&wdata_cur, (size_t) n_as * sizeof(int64_t), 64);
+        mmid_row_mapping * csr_rows = (mmid_row_mapping *) repack_incr_ptr_aligned(&wdata_cur, (size_t) total_routed * sizeof(mmid_row_mapping), 64);
+        mmid_rpk_expert * experts = (mmid_rpk_expert *) repack_incr_ptr_aligned(&wdata_cur, (size_t) n_as * sizeof(mmid_rpk_expert), 64);
+        float * gather_base = nullptr;
+        if (total_routed >= 4 && ne10 > 0) {
+            gather_base = (float *) repack_incr_ptr_aligned(&wdata_cur, (size_t) params->nth * 4 * (size_t) ne10 * sizeof(float), 64);
+        }
 
-        GGML_ASSERT(params->wsize >=
-                (GGML_PAD(nbw3, sizeof(int64_t)) +
-                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping))
-                );
+        GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
-        auto * wdata          = (char *)params->wdata;
-        auto * wdata_src1_end = (char *)wdata + GGML_PAD(nbw3, sizeof(int64_t));
+        constexpr int32_t g4_per_tile = 4;
+        constexpr int32_t tile_cols   = (int32_t)(((32 + NB_COLS - 1) / NB_COLS) * NB_COLS);
+        constexpr int32_t max_tile_cols = tile_cols;
 
-        // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
-        auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
-        struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
-
-        // src1: float32 => param type
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
-                           (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
-                           ne10);
+        // Decode fast path: pre-quantize unique src1 rows before the single barrier when ids->ne[1] < 4
+        const bool pre_quant_src1 = (ids->ne[1] < 4);
+        if (pre_quant_src1 && src1_rows > 0) {
+            if (src1_rows > 1) {
+                int32_t r0 = 0, r1 = 0;
+                ggml_work_split_range(params, (int32_t) src1_rows, 1, GGML_WORK_PROFILE_MEM, &r0, &r1);
+                for (int64_t r = r0; r < r1; ++r) {
+                    const int64_t i12 = r / ne11;
+                    const int64_t i11 = r - i12 * ne11;
+                    from_float((const float *)((const char *) src1->data + i12 * nb12 + i11 * nb11),
+                               (void *)(q_buf + i12 * nbw2 + i11 * nbw1), ne10);
+                }
+            } else if (ith == 0) {
+                from_float((const float *) src1->data, (void *) q_buf, ne10);
             }
         }
 
-#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
-
         if (ith == 0) {
-            // initialize matrix_row_counts
-            memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
+            memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
 
-            // group rows by src0 matrix
             for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
                 for (int32_t id = 0; id < n_ids; ++id) {
                     const int32_t i02 =
-                        *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
-
+                        *(const int32_t *)((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
                     GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
-
                     if (i02 == -1) {
-                        memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                        memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne0 * sizeof(float));
                         continue;
                     }
-
-                    MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
                     matrix_row_counts[i02] += 1;
                 }
             }
+
+            // sort active experts descending by routed row count (LPT)
+            int32_t n_active = 0;
+            for (int32_t cur_a = 0; cur_a < n_as; ++cur_a) {
+                if (matrix_row_counts[cur_a] > 0) {
+                    mmid_rpk_expert ew = {};
+                    ew.cur_a = cur_a;
+                    ew.cne1  = (int32_t) matrix_row_counts[cur_a];
+                    int32_t pos = n_active++;
+                    while (pos > 0 && experts[pos - 1].cne1 < ew.cne1) {
+                        experts[pos] = experts[pos - 1];
+                        pos--;
+                    }
+                    experts[pos] = ew;
+                }
+            }
+
+            const bool use_packed_q = (n_active > 0 && experts[0].cne1 >= 4);
+            const int32_t n_col_tiles = (ne01 > 0) ? (int32_t)((ne01 + tile_cols - 1) / tile_cols) : 0;
+
+            int32_t row_off  = 0;
+            int32_t g4_off   = 0;
+            int32_t rem_off  = 0;
+            int32_t tile_off = 0;
+
+            for (int32_t k = 0; k < n_active; ++k) {
+                mmid_rpk_expert & e = experts[k];
+                e.row_off = row_off;
+                matrix_row_counts[e.cur_a] = row_off;
+                row_off += e.cne1;
+
+                e.n_g4   = use_packed_q ? (e.cne1 / 4) : 0;
+                e.rem    = use_packed_q ? (e.cne1 % 4) : e.cne1;
+                e.g4_off = g4_off;
+                g4_off  += e.n_g4;
+                e.rem_off = rem_off;
+                rem_off  += e.rem;
+
+                e.tile_cols   = tile_cols;
+                e.n_col_tiles = n_col_tiles;
+                e.n_rtiles    = (e.n_g4 > 0) ? ((e.n_g4 + g4_per_tile - 1) / g4_per_tile) : 1;
+                e.tile_off    = tile_off;
+                tile_off     += e.n_col_tiles * e.n_rtiles;
+            }
+
+            for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                for (int32_t id = 0; id < n_ids; ++id) {
+                    const int32_t i02 =
+                        *(const int32_t *)((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+                    if (i02 == -1) {
+                        continue;
+                    }
+                    const int64_t pos = matrix_row_counts[i02]++;
+                    csr_rows[pos] = { id, iid1 };
+                }
+            }
+
+            hdr->n_active     = n_active;
+            hdr->total_g4     = g4_off;
+            hdr->total_rem    = rem_off;
+            hdr->total_tiles  = tile_off;
+            hdr->use_packed_q = use_packed_q ? 1 : 0;
         }
 
         ggml_barrier(params->threadpool);
 
-        // compute each matrix multiplication in sequence
-        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-            const int64_t cne1 = matrix_row_counts[cur_a];
+        const int32_t n_active    = hdr->n_active;
+        const int32_t total_tiles = hdr->total_tiles;
+        if (n_active == 0 || total_tiles <= 0) {
+            return;
+        }
 
-            if (cne1 == 0) {
-                continue;
+        const bool use_packed_q = (hdr->use_packed_q != 0);
+
+        if (use_packed_q) {
+            // pack 4-row groups for gemm and remaining single rows for gemv in parallel
+            const int32_t total_g4 = hdr->total_g4;
+            if (total_g4 > 0) {
+                float * gather_buf = gather_base + (size_t) ith * 4 * (size_t) ne10;
+                int32_t g0 = 0, g1 = 0;
+                ggml_work_split_range(params, total_g4, 1, GGML_WORK_PROFILE_MEM, &g0, &g1);
+                int32_t k = 0;
+                for (int32_t g = g0; g < g1; ++g) {
+                    while (k + 1 < n_active && g >= experts[k + 1].g4_off) {
+                        k++;
+                    }
+                    const mmid_rpk_expert & e = experts[k];
+                    const int32_t lg = g - e.g4_off;
+                    const int32_t base_r = e.row_off + lg * 4;
+                    for (int r = 0; r < 4; ++r) {
+                        const mmid_row_mapping rm = csr_rows[base_r + r];
+                        const int64_t i11 = rm.i1 % ne11;
+                        const int64_t i12 = rm.i2;
+                        memcpy(gather_buf + (size_t) r * (size_t) ne10,
+                               (const char *) src1->data + i12 * nb12 + i11 * nb11,
+                               (size_t) ne10 * sizeof(float));
+                    }
+                    ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>(
+                        gather_buf, q_buf + (size_t) base_r * nbw1, 4, ne10);
+                }
             }
 
-            const auto * src0_cur = (const char *) src0->data + cur_a*nb02;
-
-            //const int64_t nr0 = ne01; // src0 rows
-            const int64_t nr1 = cne1; // src1 rows
-
-            int64_t src0_cur_start = (ith * ne01) / nth;
-            int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
-
-            // Align boundaries to NB_COLS - round up to ensure all data is included
-            src0_cur_start = (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
-            src0_cur_end   = (src0_cur_end   % NB_COLS) ? src0_cur_end   + NB_COLS - (src0_cur_end   % NB_COLS) : src0_cur_end;
-            if (src0_cur_end > ne01) {
-                src0_cur_end = ne01;
+            const int32_t total_rem = hdr->total_rem;
+            if (total_rem > 0) {
+                int32_t r0 = 0, r1 = 0;
+                ggml_work_split_range(params, total_rem, 1, GGML_WORK_PROFILE_MEM, &r0, &r1);
+                int32_t k = 0;
+                for (int32_t r = r0; r < r1; ++r) {
+                    while (k + 1 < n_active && r >= experts[k + 1].rem_off) {
+                        k++;
+                    }
+                    const mmid_rpk_expert & e = experts[k];
+                    const int32_t lr = r - e.rem_off;
+                    const int32_t row_idx = e.row_off + e.n_g4 * 4 + lr;
+                    const mmid_row_mapping rm = csr_rows[row_idx];
+                    const int64_t i11 = rm.i1 % ne11;
+                    const int64_t i12 = rm.i2;
+                    from_float((const float *)((const char *) src1->data + i12 * nb12 + i11 * nb11),
+                               (void *)(q_buf + (size_t) row_idx * nbw1), ne10);
+                }
             }
 
-            if (src0_cur_start >= src0_cur_end) {
-                return;
+            ggml_barrier(params->threadpool);
+        } else if (!pre_quant_src1 && src1_rows > 0) {
+            int32_t r0 = 0, r1 = 0;
+            ggml_work_split_range(params, (int32_t) src1_rows, 1, GGML_WORK_PROFILE_MEM, &r0, &r1);
+            for (int64_t r = r0; r < r1; ++r) {
+                const int64_t i12 = r / ne11;
+                const int64_t i11 = r - i12 * ne11;
+                from_float((const float *)((const char *) src1->data + i12 * nb12 + i11 * nb11),
+                           (void *)(q_buf + i12 * nbw2 + i11 * nbw1), ne10);
             }
+            ggml_barrier(params->threadpool);
+        }
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+        const enum ggml_work_profile profile = use_packed_q ? GGML_WORK_PROFILE_COMPUTE : GGML_WORK_PROFILE_MEM;
+        struct ggml_work_split_ctx wctx;
+        ggml_work_split_begin(&wctx, params, total_tiles, 1, 1, 1, profile);
 
-                const int id = row_mapping.i1;  // selected expert index
+        float dst_tmp[4 * max_tile_cols];
+        int32_t cached_k = 0;
+        int32_t t0 = 0, t1 = 0;
+        while (ggml_work_split_next(&wctx, &t0, &t1)) {
+            for (int32_t t = t0; t < t1; ++t) {
+                int32_t k = cached_k;
+                const int32_t k_end = (k + 1 < n_active) ? experts[k + 1].tile_off : total_tiles;
+                if (t < experts[k].tile_off || t >= k_end) {
+                    int32_t lo = 0;
+                    int32_t hi = n_active - 1;
+                    while (lo < hi) {
+                        const int32_t mid = lo + (hi - lo + 1) / 2;
+                        if (experts[mid].tile_off <= t) {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    k = lo;
+                    cached_k = k;
+                }
 
-                const int64_t i11 = id % ne11;
-                const int64_t i12 = row_mapping.i2;  // row index in src1
+                const mmid_rpk_expert & e = experts[k];
+                const int32_t local_t  = t - e.tile_off;
+                const int32_t col_tile = local_t % e.n_col_tiles;
+                const int32_t r_tile   = local_t / e.n_col_tiles;
 
-                const int64_t i1 = id;               // selected expert index
-                const int64_t i2 = i12;              // row
+                const int64_t col_start = (int64_t) col_tile * e.tile_cols;
+                const int64_t col_end   = MIN(col_start + e.tile_cols, ne01);
+                const int64_t ncols     = col_end - col_start;
+                const char * src0_tile  = (const char *) src0->data + (int64_t) e.cur_a * nb02 + col_start * nb01;
 
-                const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
-
-                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
-                    ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
-                    src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
+                if (e.n_g4 > 0) {
+                    const int32_t g_start = r_tile * g4_per_tile;
+                    const int32_t g_end   = MIN(g_start + g4_per_tile, e.n_g4);
+                    for (int32_t g = g_start; g < g_end; ++g) {
+                        const int32_t base_r = e.row_off + g * 4;
+                        const char * vy = q_buf + (size_t) base_r * nbw1;
+                        gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                            ne00, dst_tmp, (size_t) ncols, src0_tile, vy, 4, (int) ncols);
+                        for (int r = 0; r < 4; ++r) {
+                            const mmid_row_mapping rm = csr_rows[base_r + r];
+                            float * dst_col = (float *)((char *) dst->data + (int64_t) rm.i1 * nb1 + (int64_t) rm.i2 * nb2) + col_start;
+                            memcpy(dst_col, dst_tmp + (size_t) r * (size_t) ncols, (size_t) ncols * sizeof(float));
+                        }
+                    }
+                    if (r_tile == e.n_rtiles - 1 && e.rem > 0) {
+                        const int32_t base_r = e.row_off + e.n_g4 * 4;
+                        for (int32_t r = 0; r < e.rem; ++r) {
+                            const mmid_row_mapping rm = csr_rows[base_r + r];
+                            const char * vy = q_buf + (size_t)(base_r + r) * nbw1;
+                            float * dst_col = (float *)((char *) dst->data + (int64_t) rm.i1 * nb1 + (int64_t) rm.i2 * nb2) + col_start;
+                            gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                                ne00, dst_col, ne01, src0_tile, vy, 1, (int) ncols);
+                        }
+                    }
+                } else {
+                    for (int32_t r = 0; r < e.cne1; ++r) {
+                        const mmid_row_mapping rm = csr_rows[e.row_off + r];
+                        const char * vy = use_packed_q
+                            ? (q_buf + (size_t)(e.row_off + r) * nbw1)
+                            : (q_buf + (int64_t)(rm.i1 % ne11) * nbw1 + (int64_t) rm.i2 * nbw2);
+                        float * dst_col = (float *)((char *) dst->data + (int64_t) rm.i1 * nb1 + (int64_t) rm.i2 * nb2) + col_start;
+                        gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                            ne00, dst_col, ne01, src0_tile, vy, 1, (int) ncols);
+                    }
+                }
             }
         }
-#undef MMID_MATRIX_ROW
+        ggml_work_split_end(&wctx);
     }
 
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {

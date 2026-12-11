@@ -810,6 +810,40 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_wy(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[2]->ne[0] == 128);
+
+    const char * name = "kernel_gated_delta_net_wy_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.nsg  = 4;
+    res.smem = GGML_METAL_GDN_WY_SMEM*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_wy_tensor(ggml_metal_library_t lib, const ggml_tensor * op, bool scan) {
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[2]->ne[0] == 128);
+
+    const char * name = scan ? "kernel_gated_delta_net_wy_scan_f32" : "kernel_gated_delta_net_wy_prep_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.nsg  = 4;
+    res.smem = (scan ? GGML_METAL_GDN_WY_SCAN_SMEM : GGML_METAL_GDN_WY_PREP_SMEM)*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];
@@ -1310,6 +1344,38 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     res.nr1  = nr1;
     res.nsg  = nsg;
     res.smem = smem;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_hc_pre(ggml_metal_library_t lib, int n_hc) {
+    const char * name = "kernel_mul_mv_q8_0_hc_pre_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    // one simdgroup per stream
+    res.nr0  = 4;
+    res.nr1  = 1;
+    res.nsg  = n_hc;
+    res.smem = 0;
+
+    return res;
+}
+
+// stage is build, prep, score, cut, collect or refine; build and refine are per weight type
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lm_head_sketch(ggml_metal_library_t lib, const char * stage, ggml_type type) {
+    const bool typed = strcmp(stage, "build") == 0 || strcmp(stage, "refine") == 0;
+
+    char name[256];
+    snprintf(name, 256, "kernel_lm_head_sketch_%s%s%s", stage, typed ? "_" : "", typed ? ggml_type_name(type) : "");
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
 
     return res;
 }

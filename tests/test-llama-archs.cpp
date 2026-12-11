@@ -1974,6 +1974,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 size_t          size;
                 const char *    io_threads; // LLAMA_LONGHAUL_IO_THREADS, nullptr = default
                 llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO;
+                const char *    prefetch  = nullptr; // LLAMA_LONGHAUL_PREFETCH, nullptr = default
             };
             const size_t size_min = cache_size(n_expert_used);
             // 5 slots for 2 experts used, at most one layer less one slot
@@ -1987,6 +1988,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             if (&v == &av.variants.front()) {
                 cases.push_back({ std::to_string(n_expert_used) + " slots, 1 I/O thread", size_min, "1" });
                 cases.push_back({ std::to_string(n_expert) + " slots, 16 I/O threads", cache_size(n_expert), "16" });
+                cases.push_back({ std::to_string(n_slots_mid) + " slots, prefetch off", cache_size(n_slots_mid), nullptr, LLAMA_LAZY_MODE_AUTO, "0" });
                 if (arch == LLM_ARCH_QWEN4EXP) {
                     // the PLE table read on demand from the same mapping as the experts
                     cases.push_back({ std::to_string(n_expert_used) + " slots, lazy PLE", size_min, nullptr, LLAMA_LAZY_MODE_ON });
@@ -1996,6 +1998,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 const uint32_t n_ubatch_exp = get_expected_ubatch(groups, n_expert, n_expert_used, alignment, cc.size);
 
                 set_env("LLAMA_LONGHAUL_IO_THREADS", cc.io_threads);
+                set_env("LLAMA_LONGHAUL_PREFETCH", cc.prefetch);
                 FILE * file = fopen(path.c_str(), "rb");
                 GGML_ASSERT(file != nullptr);
                 bool ok = true;
@@ -2019,6 +2022,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 }
                 fclose(file);
                 set_env("LLAMA_LONGHAUL_IO_THREADS", nullptr);
+                set_env("LLAMA_LONGHAUL_PREFETCH", nullptr);
                 LOG("LongHaul %s, cache %s: %s (%s)\n", label.c_str(), cc.name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
                 all_ok = all_ok && ok;
             }

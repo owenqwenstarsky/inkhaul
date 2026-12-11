@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -8701,6 +8702,173 @@ struct test_mul_mat_scale : public test_case {
     }
 };
 
+// the hyper-connection mix of qwen4exp for one token (see build_hc_mix): MUL_MAT (q8_0 hc_up) + RESHAPE + gated DSV4_HC_PRE
+struct test_mul_mat_hc_pre : public test_case {
+    const int64_t n_embd;
+    const int64_t n_hc;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_HC_PRE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4; // as test_mul_mat: the CPU quantizes src1 to q8_0
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_hc, n_lo, n_tokens);
+    }
+
+    test_mul_mat_hc_pre(int64_t n_embd = 64, int64_t n_hc = 4, int64_t n_lo = 128, int64_t n_tokens = 1)
+        : n_embd(n_embd), n_hc(n_hc), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd*n_hc);
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo, n_tokens);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*n_hc, n_tokens);
+        ggml_set_name(w,  "w");
+        ggml_set_name(lo, "lo");
+        ggml_set_name(x,  "x");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
+        ggml_tensor * out  = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, x,    n_embd, n_hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f/n_hc);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// the lossy LM head of the Metal backend (GGML_METAL_LM_HEAD_SKETCH=1): the rows of the top logits are exact, the others
+// estimates. a few rows are planted far above the rest so that they are the top for certain; without the env var the
+// whole output is exact and the test checks the same
+struct test_lm_head_sketch : public test_case {
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_vocab;
+
+    static constexpr int n_plant = 8;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LM_HEAD_SKETCH";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, n_embd, n_vocab);
+    }
+
+    // the sketch is made only for weights
+    bool use_weight_context() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4; // as test_mul_mat: the CPU quantizes src1
+    }
+
+    // a is the tested backend, b the CPU
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<size_t> idx(n);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + n_plant, idx.end(), [&](size_t i, size_t j) { return b[i] > b[j]; });
+
+        std::vector<bool> top(n, false);
+
+        // the planted rows: the error of test_mul_mat
+        double num = 0.0;
+        double den = 0.0;
+        for (int k = 0; k < n_plant; k++) {
+            const size_t i = idx[k];
+            top[i] = true;
+            num += (a[i] - b[i])*(a[i] - b[i]);
+            den += (double) b[i]*b[i];
+        }
+
+        // the other rows: estimates that follow the logits
+        double sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0;
+        size_t m = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (top[i]) {
+                continue;
+            }
+            sa  += a[i];
+            sb  += b[i];
+            saa += (double) a[i]*a[i];
+            sbb += (double) b[i]*b[i];
+            sab += (double) a[i]*b[i];
+            m++;
+        }
+        const double cov  = sab - sa*sb/m;
+        const double corr = cov/std::sqrt((saa - sa*sa/m)*(sbb - sb*sb/m));
+
+        return std::max(num/den, corr > 0.5 ? 0.0 : 1.0);
+    }
+
+    test_lm_head_sketch(ggml_type type = GGML_TYPE_Q6_K, int64_t n_embd = 2048, int64_t n_vocab = 65536)
+        : type(type), n_embd(n_embd), n_vocab(n_vocab) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, type, n_embd, n_vocab);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+        ggml_set_name(w, "w");
+        ggml_set_name(x, "x");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    // a fixed sign per element: x leans on it and the planted rows are made of it
+    static float sign(int64_t j) {
+        return ((j*2654435761u) >> 7) & 1 ? -1.0f : 1.0f;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine gen(std::random_device{}());
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "x") == 0) {
+                std::vector<float> x(n_embd);
+                for (int64_t j = 0; j < n_embd; j++) {
+                    x[j] = 0.5f*sign(j) + 0.5f*dist(gen);
+                }
+                ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "w") == 0) {
+                const int64_t n_chunk  = 4096;
+                const size_t  row_size = ggml_row_size(type, n_embd);
+
+                std::vector<float>   f(n_chunk*n_embd);
+                std::vector<uint8_t> q(n_chunk*row_size);
+
+                for (int64_t r0 = 0; r0 < n_vocab; r0 += n_chunk) {
+                    const int64_t nr = std::min(n_chunk, n_vocab - r0);
+                    for (int64_t r = 0; r < nr; r++) {
+                        const int64_t k = (r0 + r) % (n_vocab/n_plant) == 13 ? (r0 + r)/(n_vocab/n_plant) : -1;
+                        for (int64_t j = 0; j < n_embd; j++) {
+                            f[r*n_embd + j] = k >= 0 ? (0.5f + 0.05f*k)*sign(j) : dist(gen);
+                        }
+                    }
+                    ggml_quantize_chunk(type, f.data(), q.data(), 0, nr, n_embd, nullptr);
+                    ggml_backend_tensor_set(t, q.data(), r0*row_size, nr*row_size);
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // the short conv of inkling2 with the store of its state (see convolve and build_conv_state_store):
 // CONCAT + VIEW + VIEW + CPY + SSM_CONV (+ RESHAPE + ADD of a residual)
 struct test_ssm_conv_state : public test_case {
@@ -14603,6 +14771,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_scale(64, 1, 256));
     test_cases.emplace_back(new test_mul_mat_scale(96, 3, 512));
+    test_cases.emplace_back(new test_mul_mat_hc_pre(2048, 4, 128));
+    test_cases.emplace_back(new test_mul_mat_hc_pre(  66, 4,  64)); // n_embd not a multiple of the channels of a threadgroup
+    test_cases.emplace_back(new test_mul_mat_hc_pre( 256, 2,  32));
+    test_cases.emplace_back(new test_mul_mat_hc_pre( 256, 8, 256));
+    test_cases.emplace_back(new test_mul_mat_hc_pre( 256, 4, 128, 3)); // not fused
+
+    test_cases.emplace_back(new test_lm_head_sketch(GGML_TYPE_Q6_K, 2048, 65536));
+    test_cases.emplace_back(new test_lm_head_sketch(GGML_TYPE_Q8_0, 2048, 65600)); // a partial slice of rows
+    test_cases.emplace_back(new test_lm_head_sketch(GGML_TYPE_Q6_K,  768, 70000)); // not 8 blocks per row
     for (bool res : { false, true }) {
         test_cases.emplace_back(new test_ssm_conv_state(4, 256, 1, 1, res));
         test_cases.emplace_back(new test_ssm_conv_state(4, 256, 5, 2, res));
@@ -14724,6 +14901,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 128, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 128, 64, 1)); // the chunked kernels
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 128, 65, 2));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
@@ -15405,7 +15584,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1, 1, false, true));
     // GDN model shapes: 35B (v_repeat=2), 27B (v_repeat=3), batch sweep
-    for (int T : { 2048, 4096, 8192, 16384, 32768 }) {
+    for (int T : { 512, 2048, 4096, 8192, 16384, 32768 }) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2));
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 3));
     }
