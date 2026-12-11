@@ -9,8 +9,11 @@ extern "C" {
 #endif
 
 // return true if op part of extra "accelerator"
-bool ggml_cpu_extra_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op);
-bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size_t * size);
+bool         ggml_cpu_extra_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op);
+bool         ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size_t * size);
+const void * ggml_cpu_extra_get_traits(const struct ggml_tensor * op);
+bool         ggml_cpu_extra_supports_mul_mat_siblings(const struct ggml_tensor * op);
+bool         ggml_cpu_extra_compute_forward_mul_mat_siblings(struct ggml_compute_params * params, struct ggml_tensor ** ops, int n_ops);
 
 #ifdef __cplusplus
 }
@@ -22,6 +25,13 @@ class tensor_traits {
     virtual ~tensor_traits();
     virtual bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size)        = 0;
     virtual bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) = 0;
+    virtual bool supports_mul_mat_siblings() const { return false; }
+    virtual bool compute_forward_mul_mat_siblings(struct ggml_compute_params * params, struct ggml_tensor ** ops, int n_ops) {
+        GGML_UNUSED(params);
+        GGML_UNUSED(ops);
+        GGML_UNUSED(n_ops);
+        return false;
+    }
 };
 
 class extra_buffer_type {

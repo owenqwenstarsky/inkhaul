@@ -535,6 +535,53 @@ void ggml_barrier(struct ggml_threadpool * tp);
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 
+enum ggml_work_profile {
+    GGML_WORK_PROFILE_MEM     = 0,
+    GGML_WORK_PROFILE_COMPUTE = 1,
+    GGML_WORK_PROFILE_COUNT   = 2,
+};
+
+struct ggml_work_split_ctx {
+    struct ggml_threadpool * tp;
+    int                      ith;
+    int                      nth;
+    int                      profile;
+    int32_t                  total;
+    int32_t                  align;
+    int32_t                  min_tile;
+    int32_t                  local_step;
+    int32_t                  stolen_cur;
+    int32_t                  stolen_end;
+    uint32_t                 op_seq;
+    int64_t                  work_done;
+    uint64_t                 t_start;
+    bool                     active;
+};
+
+void ggml_work_split_begin(
+        struct ggml_work_split_ctx * ctx,
+        const struct ggml_compute_params * params,
+        int32_t total,
+        int32_t align,
+        int32_t min_tile,
+        int32_t local_step,
+        enum ggml_work_profile profile);
+
+bool ggml_work_split_next(
+        struct ggml_work_split_ctx * ctx,
+        int32_t * out_start,
+        int32_t * out_end);
+
+void ggml_work_split_end(struct ggml_work_split_ctx * ctx);
+
+void ggml_work_split_range(
+        const struct ggml_compute_params * params,
+        int32_t total,
+        int32_t align,
+        enum ggml_work_profile profile,
+        int32_t * out_start,
+        int32_t * out_end);
+
 #ifdef __cplusplus
 }
 #endif
