@@ -393,6 +393,7 @@ struct server_chat_params {
     bool enable_thinking = true;
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
+    int  reasoning_spiral_limit = 0;
     std::string media_path;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
@@ -401,13 +402,17 @@ struct server_chat_params {
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 
+struct server_thinking_bridge;
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    server_thinking_bridge * bridge = nullptr,
+    std::string * out_prefix_hash = nullptr);
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(
@@ -439,6 +444,51 @@ json format_response_rerank(
 // stats and metrics
 //
 
+// prompt prefix divergence forensics for a single turn
+struct server_cache_miss_info {
+    bool        has_miss      = false;
+    int32_t     token_pos     = -1; // first mismatched token index
+    int32_t     msg_index     = -1; // index into message spans, -1 if before first span or unknown
+    std::string msg_role;
+    int32_t     prev_tokens   = 0;  // cached tokens in slot before divergence
+    int32_t     reused_tokens = 0;  // tokens actually reused after checkpoint rollback
+    std::string old_snippet;
+    std::string new_snippet;
+
+    json to_json() const;
+};
+
+// per-turn LongHaul MoE cache deltas
+struct server_moe_cache_stats {
+    uint64_t decode_hits    = 0;
+    uint64_t decode_misses  = 0;
+    uint64_t decode_bytes   = 0;
+    double   decode_read_ms = 0.0;
+
+    uint64_t prefill_hits    = 0;
+    uint64_t prefill_misses  = 0;
+    uint64_t prefill_bytes   = 0;
+    double   prefill_read_ms = 0.0;
+
+    bool active() const {
+        return decode_hits + decode_misses + prefill_hits + prefill_misses > 0;
+    }
+
+    void set_delta(const llama_perf_moe_cache_data & start, const llama_perf_moe_cache_data & end) {
+        decode_hits     = end.decode_hits    >= start.decode_hits    ? end.decode_hits    - start.decode_hits    : 0;
+        decode_misses   = end.decode_misses  >= start.decode_misses  ? end.decode_misses  - start.decode_misses  : 0;
+        decode_bytes    = end.decode_bytes   >= start.decode_bytes   ? end.decode_bytes   - start.decode_bytes   : 0;
+        decode_read_ms  = end.decode_read_ms >= start.decode_read_ms ? end.decode_read_ms - start.decode_read_ms : 0.0;
+
+        prefill_hits    = end.prefill_hits    >= start.prefill_hits    ? end.prefill_hits    - start.prefill_hits    : 0;
+        prefill_misses  = end.prefill_misses  >= start.prefill_misses  ? end.prefill_misses  - start.prefill_misses  : 0;
+        prefill_bytes   = end.prefill_bytes   >= start.prefill_bytes   ? end.prefill_bytes   - start.prefill_bytes   : 0;
+        prefill_read_ms = end.prefill_read_ms >= start.prefill_read_ms ? end.prefill_read_ms - start.prefill_read_ms : 0.0;
+    }
+
+    json to_json() const;
+};
+
 // shared between server_slot and server_task_result_*
 struct server_slot_stats {
     uint64_t n_prompt_cached    = 0;
@@ -450,6 +500,9 @@ struct server_slot_stats {
     uint64_t n_draft_tokens      = 0;
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
+
+    server_cache_miss_info cache_miss;
+    server_moe_cache_stats moe_cache;
 
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set

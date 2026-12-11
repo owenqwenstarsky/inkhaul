@@ -422,6 +422,15 @@ struct server_slot {
     std::unique_ptr<server_realtime_slot> rt;
 
     server_slot_stats stats;
+    llama_perf_moe_cache_data moe_cache_start = {};
+
+    void snapshot_moe_cache_start() {
+        moe_cache_start = llama_perf_moe_cache(ctx_tgt);
+    }
+
+    void update_moe_cache_stats() {
+        stats.moe_cache.set_delta(moe_cache_start, llama_perf_moe_cache(ctx_tgt));
+    }
 
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
@@ -461,6 +470,7 @@ struct server_slot {
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
+        moe_cache_start = {};
         n_accepted_per_pos.clear();
 
         n_predict_max = -1;
@@ -1615,7 +1625,8 @@ private:
             params_base.cache_idle_slots = false;
         }
 
-        if (params_base.cache_ram_mib != 0) {
+        const bool has_disk_cache = !params_base.cache_disk_dir.empty() && params_base.cache_disk_mib != 0;
+        if (params_base.cache_ram_mib != 0 || has_disk_cache) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
@@ -1624,6 +1635,20 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            if (has_disk_cache) {
+                const std::string model_key = string_format("%s|v=%d|l=%d|e=%d|ctx=%d|k=%d|v=%d|ks=%d|vs=%d|dft=%d",
+                        params_base.model.path.c_str(),
+                        llama_vocab_n_tokens(vocab),
+                        llama_model_n_layer(model_tgt),
+                        llama_model_n_embd_inp(model_tgt),
+                        n_ctx_slot(),
+                        (int) params_base.cache_type_k,
+                        (int) params_base.cache_type_v,
+                        (int) params_base.cache_type_k_swa,
+                        (int) params_base.cache_type_v_swa,
+                        ctx_dft != nullptr ? 1 : 0);
+                prompt_cache->init_disk(params_base.cache_disk_dir, params_base.cache_disk_mib, model_key);
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1676,8 +1701,8 @@ private:
         metrics.init();
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+            if (!prompt_cache) {
+                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram or --cache-disk-dir, disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
@@ -1750,6 +1775,7 @@ private:
                 /* enable_thinking       */ enable_thinking,
                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
+                /* reasoning_spiral_lim  */ params_base.sampling.reasoning_spiral_limit,
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser
@@ -2360,6 +2386,7 @@ private:
 
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
+            slot.update_moe_cache_stats();
             res->stats = slot.stats;
         }
 
@@ -2399,6 +2426,7 @@ private:
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
         }
+        slot.update_moe_cache_stats();
         res->stats           = slot.stats;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
@@ -2690,35 +2718,7 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
-        // evict checkpoints within min-step of a previous checkpoint, unless they were
-        // created by the current task
-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-                it = slot.prompt.checkpoints.erase(it);
-                continue;
-            }
-
-            last = cur.n_tokens;
-            ++it;
-        }
-
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
-
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
+        slot.prompt.prune_checkpoints(id_task, params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
@@ -3990,6 +3990,7 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
+                        slot.snapshot_moe_cache_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -4164,6 +4165,7 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+                            const int prev_tokens = slot.prompt.n_tokens();
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
@@ -4260,6 +4262,48 @@ private:
                                         ++it;
                                     }
                                 }
+                            }
+                            if (slot.task->params.cache_prompt && prev_tokens > 0 && (n_prefix < prev_tokens || n_past < n_prefix)) {
+                                auto & miss = slot.stats.cache_miss;
+                                miss.has_miss      = true;
+                                miss.token_pos     = n_prefix;
+                                miss.prev_tokens   = prev_tokens;
+                                miss.reused_tokens = n_past;
+
+                                const auto & spans = slot.task->params.message_spans;
+                                const int32_t span_idx = spans.find_span_index(n_prefix);
+                                if (span_idx >= 0) {
+                                    miss.msg_index = span_idx;
+                                    miss.msg_role  = common_chat_role_to_string(spans.spans[span_idx].role);
+                                } else if (!spans.spans.empty() && n_prefix < (int32_t) spans.spans.front().pos) {
+                                    miss.msg_role = "prefix";
+                                }
+
+                                auto build_snippet = [&](const server_tokens & toks) {
+                                    const int n_ctx_diff = slots_n_diff > 0 ? slots_n_diff : 8;
+                                    const int np0 = std::max<int>(n_prefix - n_ctx_diff, 0);
+                                    const int np1 = std::min<int>(n_prefix + n_ctx_diff + 2, (int) toks.size());
+                                    std::string out;
+                                    for (int i = np0; i < np1 && out.size() < 160; ++i) {
+                                        if (i == n_prefix) {
+                                            out += " | ";
+                                        }
+                                        const auto token = toks[i];
+                                        out += token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
+                                    }
+                                    if (out.size() > 160) {
+                                        out.resize(160);
+                                    }
+                                    return validate_utf8(out);
+                                };
+
+                                miss.old_snippet = build_snippet(slot.prompt.tokens);
+                                miss.new_snippet = build_snippet(slot.task->tokens);
+
+                                SLT_INF(slot, "prompt cache diverged at token %d/%d (msg %d, role %s), reused %d tokens\n",
+                                        miss.token_pos, miss.prev_tokens, miss.msg_index,
+                                        miss.msg_role.empty() ? "unknown" : miss.msg_role.c_str(),
+                                        miss.reused_tokens);
                             }
                         }
 
@@ -4409,7 +4453,12 @@ private:
                     }
 
                     const auto & spans = slot.task->params.message_spans;
-                    const auto last_user_pos = spans.last_user_message_pos();
+                    const auto last_user_pos      = spans.last_role_pos(COMMON_CHAT_ROLE_USER);
+                    const auto last_assistant_pos = spans.last_role_pos(COMMON_CHAT_ROLE_ASSISTANT);
+                    const auto last_tool_pos      = spans.last_role_pos(COMMON_CHAT_ROLE_TOOL);
+                    auto is_last_turn_pos = [&](int32_t pos) {
+                        return pos >= 0 && (pos == last_user_pos || pos == last_assistant_pos || pos == last_tool_pos);
+                    };
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4453,12 +4502,12 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // break at the latest user/assistant/tool boundary, or at earlier turn boundaries at least min step past the last checkpoint
+                        if (do_checkpoint && spans.is_turn_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (is_last_turn_pos(pos) || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -4492,8 +4541,8 @@ private:
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_turn_start = spans.is_turn_start(n_tokens_start);
+                    const bool is_last_turn  = is_last_turn_pos(n_tokens_start);
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4514,9 +4563,9 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // skip ordinary mid-prompt checkpoints, unless the batch starts a turn
+                        // boundary or we are near the end of the prompt
+                        if (!is_turn_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -4533,10 +4582,10 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // no need to create checkpoints that are too close together, unless it's the latest turn boundary
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_turn || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -5284,7 +5333,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            const std::string & thinking_prefix_hash) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -5383,7 +5433,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         } else {
             json arr = json::array();
             for (auto & res : all_results.results) {
-                GGML_ASSERT(dynamic_cast<server_task_result_cmpl_final*>(res.get()) != nullptr);
+                auto * final_res = dynamic_cast<server_task_result_cmpl_final*>(res.get());
+                GGML_ASSERT(final_res != nullptr);
+                if (!thinking_prefix_hash.empty() && params.cache_thinking_bridge) {
+                    thinking_bridge.record_response(thinking_prefix_hash, final_res->oaicompat_msg);
+                }
                 arr.push_back(res->to_json());
             }
             GGML_ASSERT(!arr.empty() && "empty results");
@@ -5432,6 +5486,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
         );
 
+        if (!thinking_prefix_hash.empty() && params.cache_thinking_bridge) {
+            if (auto * final_res = dynamic_cast<server_task_result_cmpl_final*>(first_result.get())) {
+                thinking_bridge.record_response(thinking_prefix_hash, final_res->oaicompat_msg);
+            }
+        }
+
         // next responses are streamed
         // to be sent immediately
         json first_result_json = first_result->to_json();
@@ -5446,7 +5506,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+        server_thinking_bridge * bridge_ptr = (!thinking_prefix_hash.empty() && params.cache_thinking_bridge) ? &thinking_bridge : nullptr;
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, bridge_ptr, thinking_prefix_hash](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -5531,6 +5592,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
+                    if (bridge_ptr != nullptr) {
+                        if (auto * final_res = dynamic_cast<server_task_result_cmpl_final*>(result.get())) {
+                            bridge_ptr->record_response(thinking_prefix_hash, final_res->oaicompat_msg);
+                        }
+                    }
                     json res_json = result->to_json();
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);
@@ -5998,19 +6064,23 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
         common_chat_session session;
+        std::string thinking_prefix_hash;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            params.cache_thinking_bridge ? &thinking_bridge : nullptr,
+            &thinking_prefix_hash);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            session);
+            session,
+            thinking_prefix_hash);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -6061,19 +6131,23 @@ void server_routes::init_routes() {
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
+        std::string thinking_prefix_hash;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            params.cache_thinking_bridge ? &thinking_bridge : nullptr,
+            &thinking_prefix_hash);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            session);
+            session,
+            thinking_prefix_hash);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -6359,19 +6433,23 @@ void server_routes::init_routes() {
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
+        std::string thinking_prefix_hash;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            params.cache_thinking_bridge ? &thinking_bridge : nullptr,
+            &thinking_prefix_hash);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            session);
+            session,
+            thinking_prefix_hash);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {

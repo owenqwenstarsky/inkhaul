@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <regex>
 #include <string>
 #include <thread>
@@ -936,6 +938,270 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_cache_bust_forensics(testing & t) {
+    common_chat_msg_spans spans;
+    spans.add(COMMON_CHAT_ROLE_SYSTEM,    0,  20);
+    spans.add(COMMON_CHAT_ROLE_USER,      20, 15);
+    spans.add(COMMON_CHAT_ROLE_ASSISTANT, 35, 25);
+    spans.add(COMMON_CHAT_ROLE_TOOL,      60, 10);
+    spans.add(COMMON_CHAT_ROLE_ASSISTANT, 70, 20);
+
+    t.assert_equal("span at 0",  0, spans.find_span_index(0));
+    t.assert_equal("span at 35", 2, spans.find_span_index(35));
+    t.assert_equal("span at 65", 3, spans.find_span_index(65));
+    t.assert_equal("span out of range", -1, spans.find_span_index(90));
+    t.assert_equal("span negative",     -1, spans.find_span_index(-1));
+
+    t.assert_true("turn start user",      spans.is_turn_start(20));
+    t.assert_true("turn start assistant", spans.is_turn_start(35));
+    t.assert_true("turn start tool",      spans.is_turn_start(60));
+    t.assert_true("not turn start sys",   !spans.is_turn_start(0));
+    t.assert_true("not turn start mid",   !spans.is_turn_start(40));
+
+    t.assert_equal("last user",      20, spans.last_role_pos(COMMON_CHAT_ROLE_USER));
+    t.assert_equal("last assistant", 70, spans.last_role_pos(COMMON_CHAT_ROLE_ASSISTANT));
+    t.assert_equal("last tool",      60, spans.last_role_pos(COMMON_CHAT_ROLE_TOOL));
+    t.assert_true ("is_last_turn_start old assistant false", !spans.is_last_turn_start(35));
+    t.assert_true ("is_last_turn_start latest assistant",     spans.is_last_turn_start(70));
+    t.assert_true ("is_last_turn_start latest tool",          spans.is_last_turn_start(60));
+
+    server_slot_stats stats;
+    // inactive moe_cache and no miss should not pollute timings JSON
+    json j0 = stats.to_json();
+    t.assert_true("no cache_miss by default", !j0.contains("cache_miss"));
+    t.assert_true("no moe_cache by default",  !j0.contains("moe_cache"));
+
+    stats.cache_miss.has_miss      = true;
+    stats.cache_miss.token_pos     = 35;
+    stats.cache_miss.msg_index     = 2;
+    stats.cache_miss.msg_role      = "assistant";
+    stats.cache_miss.prev_tokens   = 90;
+    stats.cache_miss.reused_tokens = 20;
+    stats.cache_miss.old_snippet   = "<think>abc</think>";
+    stats.cache_miss.new_snippet   = "answer";
+
+    llama_perf_moe_cache_data start = {};
+    start.decode_hits   = 10;
+    start.decode_misses = 2;
+    start.decode_bytes  = 1024 * 1024;
+    start.decode_read_ms = 5.0;
+    llama_perf_moe_cache_data end = start;
+    end.decode_hits    += 90;
+    end.decode_misses  += 10;
+    end.decode_bytes   += 4 * 1024 * 1024;
+    end.decode_read_ms += 12.5;
+    end.prefill_hits   += 50;
+    end.prefill_misses += 50;
+
+    stats.moe_cache.set_delta(start, end);
+    json j1 = stats.to_json();
+    t.assert_true("has cache_miss", j1.contains("cache_miss"));
+    t.assert_equal("miss token_pos", 35, j1.at("cache_miss").at("token_pos").get<int>());
+    t.assert_equal("miss msg_role", std::string("assistant"), j1.at("cache_miss").at("msg_role").get<std::string>());
+    t.assert_true("has moe_cache", j1.contains("moe_cache"));
+    t.assert_equal("decode_hits delta",   (uint64_t) 90, j1.at("moe_cache").at("decode_hits").get<uint64_t>());
+    t.assert_equal("decode_misses delta", (uint64_t) 10, j1.at("moe_cache").at("decode_misses").get<uint64_t>());
+    t.assert_true("decode_hit_rate 0.9", std::fabs(j1.at("moe_cache").at("decode_hit_rate").get<double>() - 0.9) < 1e-6);
+}
+
+static void test_checkpoint_pruning(testing & t) {
+    auto add_ckpt = [](server_prompt & p, int id_task, int64_t n_tokens) {
+        auto c = std::make_shared<common_prompt_checkpoint>();
+        c->id_task  = id_task;
+        c->n_tokens = n_tokens;
+        c->pos_min  = (llama_pos) (n_tokens - 1);
+        c->pos_max  = (llama_pos) (n_tokens - 1);
+        p.checkpoints.push_back(std::move(c));
+    };
+
+    t.test("pins first checkpoint on FIFO eviction", [&](testing & t) {
+        server_prompt p;
+        add_ckpt(p, 1, 1000);   // system + tools (pinned)
+        add_ckpt(p, 2, 10000);
+        add_ckpt(p, 3, 20000);
+        add_ckpt(p, 4, 30000);
+
+        p.prune_checkpoints(/* id_task = */ 5, /* max_checkpoints = */ 4, /* min_step = */ 8192);
+        t.assert_equal("size after prune", (size_t) 3, p.checkpoints.size());
+        t.assert_equal("first checkpoint pinned", (int64_t) 1000, p.checkpoints.front()->n_tokens);
+        auto it = p.checkpoints.begin();
+        ++it;
+        t.assert_equal("second oldest evicted", (int64_t) 20000, (*it)->n_tokens);
+    });
+
+    t.test("thins close older checkpoints before FIFO", [&](testing & t) {
+        server_prompt p;
+        add_ckpt(p, 1, 1000);
+        add_ckpt(p, 1, 1500); // within min_step of 1000, older task
+        add_ckpt(p, 2, 12000);
+        add_ckpt(p, 3, 12500); // current task 3, protected from min_step thinning
+
+        p.prune_checkpoints(/* id_task = */ 3, /* max_checkpoints = */ 4, /* min_step = */ 8192);
+        t.assert_equal("size after thin", (size_t) 3, p.checkpoints.size());
+        t.assert_equal("pinned kept", (int64_t) 1000, p.checkpoints.front()->n_tokens);
+        t.assert_equal("current task kept", (int64_t) 12500, p.checkpoints.back()->n_tokens);
+    });
+}
+
+static void test_thinking_bridge(testing & t) {
+    server_thinking_bridge bridge(4);
+
+    common_chat_msg sys;
+    sys.role = "system";
+    sys.content = "You are a coding assistant.";
+
+    common_chat_msg u1;
+    u1.role = "user";
+    u1.content = "Check git status.";
+
+    // Turn 1 request
+    std::vector<common_chat_msg> req1 = { sys, u1 };
+    size_t restored = 0;
+    const std::string p1 = bridge.restore_messages(req1, &restored);
+    t.assert_equal("turn 1 restored 0", (size_t) 0, restored);
+
+    // Server generates assistant message with reasoning + tool call with specific key order
+    common_chat_msg a1;
+    a1.role = "assistant";
+    a1.reasoning_content = "I should inspect git status first.";
+    a1.tool_calls.push_back({ "run_command", R"({"z_flag":true,"cmd":"git status"})", "srv_id_1" });
+    bridge.record_response(p1, a1);
+
+    // Turn 2: client strips reasoning_content, reorders JSON keys, and rewrites tool call ID
+    common_chat_msg a1_client;
+    a1_client.role = "assistant";
+    a1_client.tool_calls.push_back({ "run_command", R"({"cmd": "git status", "z_flag": true})", "client_id_99" });
+
+    common_chat_msg t1;
+    t1.role = "tool";
+    t1.content = "clean";
+
+    std::vector<common_chat_msg> req2 = { sys, u1, a1_client, t1 };
+    const std::string p2 = bridge.restore_messages(req2, &restored);
+    t.assert_equal("turn 2 restored 1", (size_t) 1, restored);
+    t.assert_equal("restored reasoning", a1.reasoning_content, req2[2].reasoning_content);
+    t.assert_equal("restored key order", a1.tool_calls[0].arguments, req2[2].tool_calls[0].arguments);
+    t.assert_equal("preserved incoming id", std::string("client_id_99"), req2[2].tool_calls[0].id);
+
+    // Turn 2 generates another identical tool call with DIFFERENT reasoning -> must not collide!
+    common_chat_msg a2;
+    a2.role = "assistant";
+    a2.reasoning_content = "Let me check git status a second time after tool output.";
+    a2.tool_calls.push_back({ "run_command", R"({"z_flag":true,"cmd":"git status"})", "srv_id_2" });
+    bridge.record_response(p2, a2);
+
+    // Turn 3: both a1 and a2 stripped; both restore their own distinct reasoning
+    common_chat_msg a2_client;
+    a2_client.role = "assistant";
+    a2_client.tool_calls.push_back({ "run_command", R"({"cmd":"git status","z_flag":true})", "client_id_200" });
+
+    std::vector<common_chat_msg> req3 = { sys, u1, a1_client, t1, a2_client };
+    bridge.restore_messages(req3, &restored);
+    t.assert_equal("turn 3 restored 2", (size_t) 2, restored);
+    t.assert_equal("turn 3 a1 reasoning", a1.reasoning_content, req3[2].reasoning_content);
+    t.assert_equal("turn 3 a2 reasoning", a2.reasoning_content, req3[4].reasoning_content);
+    t.assert_equal("turn 3 a2 id preserved", std::string("client_id_200"), req3[4].tool_calls[0].id);
+
+    // Also works when turn 1 was NOT stripped (stripped-form hash chain is invariant)
+    std::vector<common_chat_msg> req3_unstripped = { sys, u1, a1, t1, a2_client };
+    bridge.restore_messages(req3_unstripped, &restored);
+    t.assert_equal("invariant chain restored a2", a2.reasoning_content, req3_unstripped[4].reasoning_content);
+
+    // Excessive nesting depth throws std::invalid_argument
+    std::string deep(COMMON_RECURSIVE_LIMIT + 10, '[');
+    deep.append(COMMON_RECURSIVE_LIMIT + 10, ']');
+    bool threw = false;
+    try {
+        (void) server_thinking_bridge::canonicalize_tool_arguments(deep);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    t.assert_true("deep JSON throws invalid_argument", threw);
+}
+
+static void test_prompt_cache_disk(testing & t) {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("llama_pcache_test_" + std::to_string(ggml_time_us()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    auto make_state = [](const llama_tokens & toks, uint8_t fill_byte, size_t payload_bytes) {
+        server_prompt_cache_state st;
+        st.prompt.tokens = server_tokens(toks, false);
+        st.data.main.resize(payload_bytes);
+        std::fill(st.data.main.begin(), st.data.main.end(), fill_byte);
+        st.data.drft.resize(16);
+        std::fill(st.data.drft.begin(), st.data.drft.end(), (uint8_t) (fill_byte + 1));
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = (int64_t) toks.size();
+        ckpt->pos_min  = 0;
+        ckpt->pos_max  = (llama_pos) toks.size() - 1;
+        ckpt->data_tgt.resize(8);
+        std::fill(ckpt->data_tgt.begin(), ckpt->data_tgt.end(), fill_byte);
+        ckpt->data_spec = { 1, 2, 3, 4 };
+        st.prompt.checkpoints.push_back(std::move(ckpt));
+        return st;
+    };
+
+    const llama_tokens toks_a = { 10, 20, 30, 40, 50, 60 };
+    const llama_tokens toks_b = { 90, 91, 92, 93, 94, 95 };
+
+    {
+        server_prompt_cache cache(/* limit_size_mib = */ 1, /* limit_tokens = */ 0);
+        cache.init_disk(tmp_dir.string(), /* limit_disk_mib = */ 64, "model_key_v1");
+
+        auto st_a = make_state(toks_a, 0xAB, 2048);
+        t.assert_true("spill A", cache.spill_state_to_disk(st_a));
+        t.assert_equal("1 disk entry", (size_t) 1, cache.disk_entries.size());
+
+        server_prompt empty_slot;
+        server_tokens query_a(llama_tokens{ 10, 20, 30, 40, 50, 60, 70 }, false);
+        t.assert_true("has_better finds disk entry", cache.has_better(empty_slot, query_a, {}));
+
+        server_prompt_cache_state restored;
+        t.assert_true("read_disk_entry succeeds", cache.read_disk_entry(cache.disk_entries.front(), restored));
+        t.assert_true("tokens match", restored.prompt.tokens.get_tokens() == toks_a);
+        t.assert_equal("main size", (size_t) 2048, restored.data.main.size());
+        t.assert_equal("main byte", (uint8_t) 0xAB, restored.data.main[1024]);
+        t.assert_equal("drft size", (size_t) 16, restored.data.drft.size());
+        t.assert_equal("checkpoints count", (size_t) 1, restored.prompt.checkpoints.size());
+        t.assert_equal("ckpt spec size", (size_t) 4, restored.prompt.checkpoints.front()->data_spec.size());
+
+        // put B into RAM and let destructor flush_to_disk() persist it
+        auto * slot_b = cache.alloc(make_state(toks_b, 0xCD, 1024).prompt, 1024, 16);
+        t.assert_true("alloc B", slot_b != nullptr);
+        std::fill(slot_b->data.main.begin(), slot_b->data.main.end(), 0xCD);
+        std::fill(slot_b->data.drft.begin(), slot_b->data.drft.end(), 0xCE);
+    }
+
+    // Drop a corrupt .pcache file in the directory to verify scanner ignores it safely
+    {
+        std::ofstream bad(tmp_dir / "corrupt.pcache", std::ios::binary);
+        bad << "LPCHbadtruncated";
+    }
+
+    // Simulated restart with matching model_key reloads both A and B
+    {
+        server_prompt_cache reloaded(1, 0);
+        reloaded.init_disk(tmp_dir.string(), 64, "model_key_v1");
+        t.assert_equal("reloaded 2 valid entries", (size_t) 2, reloaded.disk_entries.size());
+
+        server_prompt empty_slot;
+        t.assert_true("finds A after restart", reloaded.has_better(empty_slot, server_tokens(toks_a, false), {}));
+        t.assert_true("finds B after restart", reloaded.has_better(empty_slot, server_tokens(toks_b, false), {}));
+    }
+
+    // Simulated restart with different model_key ignores incompatible entries
+    {
+        server_prompt_cache other_model(1, 0);
+        other_model.init_disk(tmp_dir.string(), 64, "different_model_v2");
+        t.assert_equal("other model loads 0 entries", (size_t) 0, other_model.disk_entries.size());
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -965,6 +1231,10 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("cache_bust_forensics", test_cache_bust_forensics);
+    t.test("checkpoint_pruning",   test_checkpoint_pruning);
+    t.test("thinking_bridge",      test_thinking_bridge);
+    t.test("prompt_cache_disk",    test_prompt_cache_disk);
 
     return t.summary();
 }

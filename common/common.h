@@ -286,6 +286,7 @@ struct common_params_sampling {
     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
+    int32_t                   reasoning_spiral_limit    = 0;   // 0 = disabled, >= 2 = max repeats of a 12-token n-gram in reasoning window
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
 
     bool backend_sampling = false;
@@ -654,13 +655,16 @@ struct common_params {
     int32_t sse_ping_interval   = 30;            // SSE ping interval in seconds
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
-    bool    cache_prompt        = true;  // whether to enable prompt caching
-    bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
+    bool    cache_prompt          = true;  // whether to enable prompt caching
+    bool    cache_idle_slots      = true;  // save and clear idle slots upon starting a new task
+    bool    cache_thinking_bridge = true;  // restore server-generated assistant reasoning/tool_calls when stripped by client
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
-    int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
-    bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    int32_t cache_ram_mib         = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    bool    cache_ram_explicit    = false; // set by --cache-ram, decision models disable the cache otherwise
+    std::string cache_disk_dir    = "";    // optional directory for disk-backed prompt cache tier (disabled when empty)
+    int32_t cache_disk_mib        = 32768; // max disk prompt cache size in MiB (-1 = no limit, 0 = disable)
 
     // llama-connect params
     bool        server_connect      = false;

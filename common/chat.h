@@ -189,10 +189,48 @@ struct common_chat_msg_spans {
         return false;
     }
 
-    int32_t last_user_message_pos() const {
+    bool is_turn_start(int32_t pos) const {
+        for (auto it = spans.begin(); it != spans.end(); ++it) {
+            if ((it->role == COMMON_CHAT_ROLE_USER ||
+                 it->role == COMMON_CHAT_ROLE_ASSISTANT ||
+                 it->role == COMMON_CHAT_ROLE_TOOL) &&
+                pos == (int32_t) it->pos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int32_t last_role_pos(common_chat_role role) const {
         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
-            if (it->role == COMMON_CHAT_ROLE_USER) {
+            if (it->role == role) {
                 return (int32_t) it->pos;
+            }
+        }
+        return -1;
+    }
+
+    int32_t last_user_message_pos() const {
+        return last_role_pos(COMMON_CHAT_ROLE_USER);
+    }
+
+    bool is_last_turn_start(int32_t pos) const {
+        if (pos < 0) {
+            return false;
+        }
+        return pos == last_role_pos(COMMON_CHAT_ROLE_USER) ||
+               pos == last_role_pos(COMMON_CHAT_ROLE_ASSISTANT) ||
+               pos == last_role_pos(COMMON_CHAT_ROLE_TOOL);
+    }
+
+    int32_t find_span_index(int32_t pos) const {
+        if (pos < 0) {
+            return -1;
+        }
+        for (size_t i = 0; i < spans.size(); ++i) {
+            const size_t p = spans[i].pos;
+            if ((size_t) pos >= p && (size_t) pos < p + spans[i].len) {
+                return (int32_t) i;
             }
         }
         return -1;

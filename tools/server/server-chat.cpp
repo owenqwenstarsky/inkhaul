@@ -1,6 +1,9 @@
 #include "server-chat.h"
 #include "server-common.h"
 
+#include "hash/hash.h"
+
+#include <algorithm>
 #include <sstream>
 
 json server_chat_convert_responses_tools(const json & tools) {
@@ -818,4 +821,178 @@ llama_tokens server_chat_get_asr_prompt(const llama_model * model) {
     jinja::runtime runtime(ctx);
     const std::string prompt = jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog))->as_string().str();
     return common_tokenize(vocab, prompt, false, true);
+}
+
+//
+// server_thinking_bridge
+//
+
+static void append_len_str(std::string & out, const std::string & s) {
+    const uint64_t len = s.size();
+    out.append(reinterpret_cast<const char *>(&len), sizeof(len));
+    out.append(s);
+}
+
+static void canonicalize_json_value(const json & val, std::string & out, int depth) {
+    if (depth > COMMON_RECURSIVE_LIMIT) {
+        throw std::invalid_argument("JSON nesting depth exceeds limit");
+    }
+    if (val.is_object()) {
+        std::vector<std::pair<std::string, const json *>> keys;
+        keys.reserve(val.size());
+        for (const auto & item : val.items()) {
+            keys.emplace_back(item.key(), &item.value());
+        }
+        std::sort(keys.begin(), keys.end(), [](const auto & a, const auto & b) {
+            return a.first < b.first;
+        });
+        out.push_back('{');
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i > 0) {
+                out.push_back(',');
+            }
+            out += json(keys[i].first).dump();
+            out.push_back(':');
+            canonicalize_json_value(*keys[i].second, out, depth + 1);
+        }
+        out.push_back('}');
+    } else if (val.is_array()) {
+        out.push_back('[');
+        bool first = true;
+        for (const auto & elem : val) {
+            if (!first) {
+                out.push_back(',');
+            }
+            first = false;
+            canonicalize_json_value(elem, out, depth + 1);
+        }
+        out.push_back(']');
+    } else {
+        out += val.dump();
+    }
+}
+
+std::string server_thinking_bridge::canonicalize_tool_arguments(const std::string & args) {
+    if (args.empty()) {
+        return args;
+    }
+    try {
+        const json parsed = json::parse(args);
+        std::string out;
+        out.reserve(args.size());
+        canonicalize_json_value(parsed, out, 0);
+        return out;
+    } catch (const std::invalid_argument &) {
+        throw;
+    } catch (const std::exception &) {
+        // non-JSON tool arguments stay verbatim
+        return args;
+    }
+}
+
+std::string server_thinking_bridge::hash_stripped_msg(const std::string & prev_hash, const common_chat_msg & msg) {
+    std::string buf;
+    buf.reserve(prev_hash.size() + msg.role.size() + msg.content.size() + 64);
+    append_len_str(buf, prev_hash);
+    append_len_str(buf, msg.role);
+    append_len_str(buf, msg.content);
+
+    const uint64_t n_parts = msg.content_parts.size();
+    buf.append(reinterpret_cast<const char *>(&n_parts), sizeof(n_parts));
+    for (const auto & part : msg.content_parts) {
+        append_len_str(buf, part.type);
+        append_len_str(buf, part.text);
+    }
+
+    append_len_str(buf, msg.tool_name);
+
+    const uint64_t n_tcs = msg.tool_calls.size();
+    buf.append(reinterpret_cast<const char *>(&n_tcs), sizeof(n_tcs));
+    for (const auto & tc : msg.tool_calls) {
+        // omit tc.id and msg.reasoning_content so stripped/rewritten turns still match
+        append_len_str(buf, tc.name);
+        append_len_str(buf, canonicalize_tool_arguments(tc.arguments));
+    }
+
+    return hash_sha256_hex(buf.data(), buf.size());
+}
+
+std::string server_thinking_bridge::restore_messages(std::vector<common_chat_msg> & messages, size_t * out_restored) {
+    size_t restored_count = 0;
+    std::string prefix_hash;
+
+    for (auto & msg : messages) {
+        const std::string cur_key = hash_stripped_msg(prefix_hash, msg);
+
+        if (msg.role == "assistant") {
+            std::lock_guard<std::mutex> lock(mtx);
+            auto it = index.find(cur_key);
+            if (it != index.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                const common_chat_msg & stored = it->second->msg;
+
+                // keep incoming tool_calls[].id so client/proxy tool_call_id matching stays intact
+                std::vector<std::string> incoming_ids;
+                incoming_ids.reserve(msg.tool_calls.size());
+                for (const auto & tc : msg.tool_calls) {
+                    incoming_ids.push_back(tc.id);
+                }
+
+                msg.reasoning_content = stored.reasoning_content;
+                msg.content           = stored.content;
+                msg.content_parts     = stored.content_parts;
+                msg.tool_calls        = stored.tool_calls;
+
+                for (size_t k = 0; k < msg.tool_calls.size() && k < incoming_ids.size(); ++k) {
+                    msg.tool_calls[k].id = incoming_ids[k];
+                }
+                restored_count++;
+            }
+        }
+
+        // always chain on the stripped form so restoration order never alters downstream keys
+        prefix_hash = cur_key;
+    }
+
+    if (out_restored != nullptr) {
+        *out_restored = restored_count;
+    }
+    return prefix_hash;
+}
+
+void server_thinking_bridge::record_response(const std::string & input_prefix_hash, const common_chat_msg & msg) {
+    if (max_entries == 0) {
+        return;
+    }
+    if (msg.reasoning_content.empty() && msg.tool_calls.empty()) {
+        return;
+    }
+
+    common_chat_msg stored = msg;
+    if (stored.role.empty()) {
+        stored.role = "assistant";
+    }
+
+    const std::string key = hash_stripped_msg(input_prefix_hash, stored);
+
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = index.find(key);
+    if (it != index.end()) {
+        it->second->msg = std::move(stored);
+        lru.splice(lru.begin(), lru, it->second);
+        return;
+    }
+
+    if (lru.size() >= max_entries) {
+        index.erase(lru.back().key);
+        lru.pop_back();
+    }
+
+    lru.push_front(entry { key, std::move(stored) });
+    index[key] = lru.begin();
+}
+
+size_t server_thinking_bridge::size() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return lru.size();
 }

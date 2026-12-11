@@ -1698,9 +1698,24 @@ extern "C" {
         int32_t n_sample;   // number of sampled tokens
     };
 
-    LLAMA_API struct llama_perf_context_data llama_perf_context      (const struct llama_context * ctx);
-    LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
-    LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
+    struct llama_perf_moe_cache_data {
+        uint64_t decode_hits;
+        uint64_t decode_misses;
+        uint64_t decode_bytes;
+        uint64_t decode_bytes_server;
+        double   decode_read_ms;
+
+        uint64_t prefill_hits;
+        uint64_t prefill_misses;
+        uint64_t prefill_bytes;
+        uint64_t prefill_bytes_server;
+        double   prefill_read_ms;
+    };
+
+    LLAMA_API struct llama_perf_context_data   llama_perf_context      (const struct llama_context * ctx);
+    LLAMA_API void                             llama_perf_context_print(const struct llama_context * ctx);
+    LLAMA_API void                             llama_perf_context_reset(      struct llama_context * ctx);
+    LLAMA_API struct llama_perf_moe_cache_data llama_perf_moe_cache    (const struct llama_context * ctx);
 
     // NOTE: the following work only with samplers constructed via llama_sampler_chain_init
     LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);

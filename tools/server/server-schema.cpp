@@ -355,6 +355,17 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));
 
+    add((new field_num("reasoning_spiral_limit", params.sampling.reasoning_spiral_limit))
+        ->set_hard_limits(0, INT32_MAX)
+        ->set_desc("Opt-in reasoning spiral detector repeat limit (0 = disabled, >= 2 = enabled)")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const int32_t v = data.at("reasoning_spiral_limit").get<int32_t>();
+            if (v == 1) {
+                throw std::invalid_argument("reasoning_spiral_limit must be 0 (disabled) or >= 2");
+            }
+            ctx.params.sampling.reasoning_spiral_limit = v;
+        }));
+
     add((new field_str("reasoning_budget_start_tag"))
         ->set_desc("Token string marking the start of the reasoning budget section")
         ->set_handler([&](field_eval_context & ctx, const json & data) {

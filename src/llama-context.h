@@ -191,7 +191,8 @@ struct llama_context {
     // perf
     //
 
-    llama_perf_context_data perf_get_data() const;
+    llama_perf_context_data   perf_get_data() const;
+    llama_perf_moe_cache_data perf_get_moe_cache_data() const;
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;

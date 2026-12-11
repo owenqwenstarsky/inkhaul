@@ -512,7 +512,75 @@ int main(void) {
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
 
-    printf("OK (12 tests passed)\n");
+    // Test 13: Opt-in spiral detector forces end when a 12-token n-gram repeats >= limit times
+    {
+        const std::vector<llama_tokens> start = {{100}};
+        const std::vector<llama_tokens> end   = {{101}};
+        const std::vector<llama_token> forced = {102, 101};
+
+        auto * smpl = common_reasoning_budget_init(
+            nullptr, start, end, forced,
+            10000, // large budget so only spiral detector triggers
+            REASONING_BUDGET_IDLE,
+            /* spiral_repeat_limit = */ 3);
+
+        // enter <think>
+        llama_sampler_accept(smpl, 100);
+        GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
+
+        // feed 12 unique tokens twice (count = 2 < 3) -> still COUNTING
+        for (int rep = 0; rep < 2; ++rep) {
+            for (llama_token tok = 200; tok < 212; ++tok) {
+                llama_sampler_accept(smpl, tok);
+                GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
+            }
+        }
+        // feed the same 12 tokens a 3rd time -> triggers FORCING on the 12th token
+        for (llama_token tok = 200; tok < 211; ++tok) {
+            llama_sampler_accept(smpl, tok);
+            GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
+        }
+        llama_sampler_accept(smpl, 211);
+        GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_FORCING);
+
+        // finish forced sequence -> DONE, then re-arm with clean spiral state
+        llama_sampler_accept(smpl, 102);
+        llama_sampler_accept(smpl, 101);
+        GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_DONE);
+
+        llama_sampler_accept(smpl, 100);
+        GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
+        for (llama_token tok = 200; tok < 212; ++tok) {
+            llama_sampler_accept(smpl, tok);
+            GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
+        }
+
+        llama_sampler_free(smpl);
+        fprintf(stderr, "  Test 'spiral detector triggers and re-arms' passed\n");
+    }
+
+    // Test 14: Spiral detector disabled when spiral_repeat_limit == 0
+    {
+        const std::vector<llama_tokens> start = {{100}};
+        const std::vector<llama_tokens> end   = {{101}};
+        const std::vector<llama_token> forced = {102, 101};
+
+        auto * smpl = common_reasoning_budget_init(
+            nullptr, start, end, forced,
+            10000, REASONING_BUDGET_IDLE, /* spiral_repeat_limit = */ 0);
+
+        llama_sampler_accept(smpl, 100);
+        for (int rep = 0; rep < 5; ++rep) {
+            for (llama_token tok = 200; tok < 212; ++tok) {
+                llama_sampler_accept(smpl, tok);
+            }
+        }
+        GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
+        llama_sampler_free(smpl);
+        fprintf(stderr, "  Test 'spiral detector disabled when limit=0' passed\n");
+    }
+
+    printf("OK (14 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();

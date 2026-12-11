@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct token_matcher {
@@ -69,6 +71,51 @@ struct common_reasoning_budget_ctx {
     size_t force_pos;         // next position in forced_tokens to force
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
+
+    // opt-in spiral detector over a rolling window of reasoning tokens
+    static constexpr size_t SPIRAL_NGRAM_LEN = 12;
+    static constexpr size_t SPIRAL_WINDOW    = 512;
+
+    int32_t spiral_repeat_limit = 0; // 0 = disabled
+    std::deque<llama_token> spiral_history;
+    std::deque<uint64_t>    spiral_hashes;
+    std::unordered_map<uint64_t, uint32_t> spiral_ngram_counts;
+
+    void spiral_reset() {
+        spiral_history.clear();
+        spiral_hashes.clear();
+        spiral_ngram_counts.clear();
+    }
+
+    // returns true if a 12-token reasoning span has repeated >= spiral_repeat_limit times in the window
+    bool spiral_push(llama_token token) {
+        if (spiral_repeat_limit <= 0) {
+            return false;
+        }
+        spiral_history.push_back(token);
+        if (spiral_history.size() > SPIRAL_NGRAM_LEN) {
+            spiral_history.pop_front();
+        }
+        if (spiral_history.size() < SPIRAL_NGRAM_LEN) {
+            return false;
+        }
+        uint64_t h = 14695981039346656037ull;
+        for (llama_token t : spiral_history) {
+            h ^= (uint64_t) (uint32_t) t;
+            h *= 1099511628211ull;
+        }
+        const uint32_t count = ++spiral_ngram_counts[h];
+        spiral_hashes.push_back(h);
+        if (spiral_hashes.size() > SPIRAL_WINDOW) {
+            const uint64_t old_h = spiral_hashes.front();
+            spiral_hashes.pop_front();
+            auto it = spiral_ngram_counts.find(old_h);
+            if (it != spiral_ngram_counts.end() && --it->second == 0) {
+                spiral_ngram_counts.erase(it);
+            }
+        }
+        return count >= (uint32_t) spiral_repeat_limit;
+    }
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
@@ -84,6 +131,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
+                ctx->spiral_reset();
                 COM_TRC("activated, budget=%d tokens\n", ctx->budget);
 
                 if (ctx->remaining <= 0) {
@@ -120,16 +168,17 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 }
             } else if (ctx->state == REASONING_BUDGET_COUNTING) {
                 ctx->remaining--;
-                if (ctx->remaining <= 0) {
+                const bool spiral_hit = ctx->spiral_push(token);
+                if (ctx->remaining <= 0 || spiral_hit) {
                     if (utf8_complete) {
                         ctx->state = REASONING_BUDGET_FORCING;
                         ctx->force_pos = 0;
                         ctx->end_matcher.reset();
-                        COM_TRC("%s", "budget exhausted, forcing end sequence\n");
+                        COM_TRC("%s", spiral_hit ? "reasoning spiral detected, forcing end sequence\n" : "budget exhausted, forcing end sequence\n");
                     } else {
                         ctx->state = REASONING_BUDGET_WAITING_UTF8;
                         ctx->end_matcher.reset();
-                        COM_TRC("%s", "budget exhausted, waiting for UTF-8 completion\n");
+                        COM_TRC("%s", spiral_hit ? "reasoning spiral detected, waiting for UTF-8 completion\n" : "budget exhausted, waiting for UTF-8 completion\n");
                     }
                 }
             }
@@ -156,6 +205,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 ctx->remaining = ctx->budget;
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
+                ctx->spiral_reset();
                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
 
                 if (ctx->remaining <= 0) {
@@ -198,12 +248,13 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
+    ctx->spiral_reset();
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
         const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
         const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
-        int32_t budget, common_reasoning_budget_state initial_state);
+        int32_t budget, common_reasoning_budget_state initial_state, int32_t spiral_repeat_limit);
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
 
@@ -241,25 +292,32 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
+        common_reasoning_budget_state     initial_state,
+        int32_t                           spiral_repeat_limit) {
     // promote COUNTING with budget <= 0 to FORCING
     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
         initial_state = REASONING_BUDGET_FORCING;
     }
 
+    auto * ctx = new common_reasoning_budget_ctx {
+        /* .vocab               = */ vocab,
+        /* .start_matcher       = */ token_matcher(start_seqs),
+        /* .end_matcher         = */ token_matcher(end_seqs),
+        /* .forced_tokens       = */ forced_tokens,
+        /* .budget              = */ budget,
+        /* .remaining           = */ budget,
+        /* .state               = */ initial_state,
+        /* .force_pos           = */ 0,
+        /* .end_match           = */ -1,
+        /* .spiral_repeat_limit = */ spiral_repeat_limit,
+        /* .spiral_history      = */ {},
+        /* .spiral_hashes       = */ {},
+        /* .spiral_ngram_counts = */ {},
+    };
+
     return llama_sampler_init(
         /* .iface = */ &common_reasoning_budget_i,
-        /* .ctx   = */ new common_reasoning_budget_ctx {
-            /* .vocab         = */ vocab,
-            /* .start_matcher = */ token_matcher(start_seqs),
-            /* .end_matcher   = */ token_matcher(end_seqs),
-            /* .forced_tokens = */ forced_tokens,
-            /* .budget        = */ budget,
-            /* .remaining     = */ budget,
-            /* .state         = */ initial_state,
-            /* .force_pos     = */ 0,
-            /* .end_match     = */ -1,
-        }
+        /* .ctx   = */ ctx
     );
 }
 
@@ -269,8 +327,9 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
-    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
+        common_reasoning_budget_state     initial_state,
+        int32_t                           spiral_repeat_limit) {
+    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state, spiral_repeat_limit);
 }
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {

@@ -10,6 +10,7 @@
 #include "hash/hash.h"
 
 #include "server-common.h"
+#include "server-chat.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -144,6 +145,44 @@ json format_error_response(const std::string & message, const enum error_type ty
 // server_slot_stats
 //
 
+json server_cache_miss_info::to_json() const {
+    json res = {
+        {"token_pos",     token_pos},
+        {"prev_tokens",   prev_tokens},
+        {"reused_tokens", reused_tokens},
+    };
+    if (msg_index >= 0) {
+        res["msg_index"] = msg_index;
+    }
+    if (!msg_role.empty()) {
+        res["msg_role"] = msg_role;
+    }
+    if (!old_snippet.empty()) {
+        res["old_snippet"] = old_snippet;
+    }
+    if (!new_snippet.empty()) {
+        res["new_snippet"] = new_snippet;
+    }
+    return res;
+}
+
+json server_moe_cache_stats::to_json() const {
+    const uint64_t dec_n = decode_hits + decode_misses;
+    const uint64_t pre_n = prefill_hits + prefill_misses;
+    return json {
+        {"decode_hits",       decode_hits},
+        {"decode_misses",     decode_misses},
+        {"decode_hit_rate",   dec_n > 0 ? (double) decode_hits / (double) dec_n : 0.0},
+        {"decode_read_mib",   decode_bytes / (1024.0 * 1024.0)},
+        {"decode_read_ms",    decode_read_ms},
+        {"prefill_hits",      prefill_hits},
+        {"prefill_misses",    prefill_misses},
+        {"prefill_hit_rate",  pre_n > 0 ? (double) prefill_hits / (double) pre_n : 0.0},
+        {"prefill_read_mib",  prefill_bytes / (1024.0 * 1024.0)},
+        {"prefill_read_ms",   prefill_read_ms},
+    };
+}
+
 json server_slot_stats::to_json() const {
     json base = {
         {"cache_n",                n_prompt_cached},
@@ -162,6 +201,14 @@ json server_slot_stats::to_json() const {
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;
+    }
+
+    if (cache_miss.has_miss) {
+        base["cache_miss"] = cache_miss.to_json();
+    }
+
+    if (moe_cache.active()) {
+        base["moe_cache"] = moe_cache.to_json();
     }
 
     return base;
@@ -1491,7 +1538,9 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    server_thinking_bridge * bridge,
+    std::string * out_prefix_hash)
 {
     json llama_params;
 
@@ -1584,6 +1633,16 @@ json oaicompat_chat_params_parse(
 
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
+    if (bridge != nullptr) {
+        size_t n_restored = 0;
+        const std::string prefix_hash = bridge->restore_messages(inputs.messages, &n_restored);
+        if (out_prefix_hash != nullptr) {
+            *out_prefix_hash = prefix_hash;
+        }
+        if (n_restored > 0) {
+            SRV_DBG("thinking bridge restored %zu assistant message(s)\n", n_restored);
+        }
+    }
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
@@ -1682,6 +1741,7 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
             llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
+            llama_params["reasoning_spiral_limit"] = json_value(body, "reasoning_spiral_limit", opt.reasoning_spiral_limit);
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
         }
     }
