@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.10
+# syntax=docker/dockerfile:1.19
 # InkHaul Runpod serverless worker. Build from the repo root:
 #   docker build -f runpod/Dockerfile -t inkhaul-runpod .
 
