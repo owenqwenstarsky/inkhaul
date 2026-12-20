@@ -21,3 +21,11 @@ unresolved-reference = "ignore"
 import-not-found = "ignore"
 missing-attribute = "ignore"
 missing-union-attribute = "ignore"
+
+[[overrides]]
+include = ["./runpod/**"]
+
+[overrides.rules]
+# worker deps (runpod, aiohttp, huggingface_hub) are installed only in the image
+import-not-found = "ignore"
+missing-attribute = "ignore"

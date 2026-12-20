@@ -1,0 +1,124 @@
+name: Runpod worker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "CMAKE_CUDA_ARCHITECTURES"
+        default: "86-real;89-real;120a-real"
+      fa_quants:
+        description: "GGML_CUDA_FA_QUANTS (empty = Dockerfile default, or all)"
+        default: ""
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/runpod-image.yml'
+      - 'runpod/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'common/**'
+      - 'ggml/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tools/server/**'
+      - 'vendor/**'
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/runpod-image.yml'
+      - 'runpod/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Worker tests
+        run: |
+          pip install -r runpod/requirements.txt
+          python -m unittest discover -s runpod/tests -v
+
+  image:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/inkhaul-runpod
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build args
+        id: args
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+          FA_QUANTS: ${{ inputs.fa_quants }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "IMAGE_REVISION=${GITHUB_SHA}"
+            if [ -n "$CUDA_ARCHS" ]; then echo "CUDA_ARCHS=$CUDA_ARCHS"; fi
+            if [ -n "$FA_QUANTS" ]; then echo "FA_QUANTS=$FA_QUANTS"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: runpod/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ steps.args.outputs.list }}
+          cache-from: type=gha,scope=runpod
+          cache-to: type=gha,mode=max,scope=runpod
+          # one manifest per tag, no attestation index
+          provenance: false
+
+      - name: Image size
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          image="ghcr.io/${OWNER,,}/inkhaul-runpod:sha-${GITHUB_SHA::7}"
+          bytes=$(docker buildx imagetools inspect --raw "$image" | jq '[.layers[].size] | add')
+          echo "compressed size of $image: $((bytes / 1024 / 1024)) MiB" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$bytes" -gt $((6 * 1024 * 1024 * 1024)) ]; then
+            echo "::error::image is over 6 GiB compressed"
+            exit 1
+          fi
