@@ -1,4 +1,4 @@
-// checks how -es, -kvd, -lhcd and -lhs are resolved against the devices of this machine (no model is loaded)
+// checks how -es, -kvd and -lhcd are resolved against the devices of this machine (no model is loaded)
 // run with GGML_METAL_DEVICES=2 (or two GPUs) for the checks of the split itself
 
 #include "arg.h"
@@ -151,16 +151,6 @@ int main(void) {
     assert(parse_fails({ "-es", gpu0 + "=abc" }));
     assert(parse_fails({ "-es", "NODEV=100" }));
 
-    // -lhs: a local GPU that holds no layers, so it needs another GPU
-    assert(parse_fails({ "-lhs", "NODEV" }));
-    assert(parse_fails({ "-lhs", gpu0, "-dev", gpu0 }));
-    assert(parse_fails({ "-lhs", gpu0, "-sm", "tensor" }));
-    assert(parse_fails({ "-lhs", gpu0, "-es", gpu0 + "=100" }));
-    assert(parse_fails({ "-lhs", gpu0, "-sm", "expert" }));
-    if (n == 1) {
-        assert(parse_fails({ "-lhs", gpu0 }));
-    }
-
     if (n < 2) {
         printf("test-arg-expert-split: %zu device, skipping the split checks (set GGML_METAL_DEVICES=2)\n", n);
         printf("test-arg-expert-split: OK\n");
@@ -255,33 +245,6 @@ int main(void) {
         const common_params draft_d1 = common_base_params_to_speculative(params);
         assert(draft_d1.split_mode == LLAMA_SPLIT_MODE_LAYER);
         assert(devices_of(draft_d1).size() == 1 && devices_of(draft_d1)[0] == devs[1]);
-    }
-
-    // -lhs: the store is left out of the devices of the model, the other device options do not see it
-    {
-        assert(parse_ok({ "-lhs", d1 }, params));
-        assert(params.longhaul_store_dev == devs[1]);
-        assert(params.devices.empty());
-        assert(parse_ok({ "-lhs", d1, "-dev", d0 }, params));
-        assert(params.longhaul_store_dev == devs[1]);
-        assert(parse_fails({ "-lhs", d1, "-dev", d0 + "," + d1 }));
-        assert(parse_ok({ "-lhs", d1, "-lhcd", d0 + "=1G" }, params));
-        for (ggml_backend_dev_t dev : devices_of(params)) {
-            assert(dev != devs[1]);
-        }
-        assert(parse_fails({ "-lhs", d1, "-lhcd", d1 + "=1G" }));
-        setenv("LLAMA_ARG_LONGHAUL_STORE", d1.c_str(), 1);
-        assert(parse_ok({}, params));
-        assert(params.longhaul_store_dev == devs[1]);
-        unsetenv("LLAMA_ARG_LONGHAUL_STORE");
-        assert(common_model_params_to_llama(params).longhaul_store == devs[1]);
-
-        // a draft model keeps the store, unless it runs on the GPU of the store
-        assert(parse_ok({ "-lhs", d1 }, params));
-        params.speculative.draft.mparams.path = "draft.gguf";
-        assert(common_base_params_to_speculative(params).longhaul_store_dev == devs[1]);
-        params.speculative.draft.devices = { devs[1], nullptr };
-        assert(common_base_params_to_speculative(params).longhaul_store_dev == nullptr);
     }
 
     // invalid splits

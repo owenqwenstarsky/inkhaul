@@ -609,10 +609,6 @@ struct common_params {
     std::string kv_device;              // -kvd
     std::string longhaul_cache_devices; // -lhcd
 
-    // -lhs DEV: the GPU that holds a copy of all experts on disk and no layers, resolved after parsing
-    std::string        longhaul_store;
-    ggml_backend_dev_t longhaul_store_dev = nullptr;
-
     // --kv-remote DEV: the RPC device that holds the KV cache and runs the attention of the full-attention layers, and tokenizes;
     // resolved after parsing to kv_gpu, an index into devices
     std::string kv_remote;
