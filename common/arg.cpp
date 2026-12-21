@@ -1131,6 +1131,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     common_params_resolve_expert_split(params);
     common_params_resolve_kv_remote(params);
 
+    if (params.longhaul_ram && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::invalid_argument("--longhaul-ram does not apply to --split-mode tensor, which keeps all experts in memory");
+    }
+    if (params.longhaul_ram && params.split_mode == LLAMA_SPLIT_MODE_EXPERT) {
+        throw std::invalid_argument("--longhaul-ram cannot be combined with --expert-share or --split-mode expert");
+    }
+
     if (params.tp_attn != LLAMA_TP_ATTN_SPLIT && params.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
         throw std::invalid_argument("--tp-attn applies only to --split-mode tensor");
     }
@@ -3090,6 +3097,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.longhaul_cache_devices = value;
         }
     ).set_env("LLAMA_ARG_LONGHAUL_CACHE_DEVICE"));
+    add_opt(common_arg(
+        {"-lhr", "--longhaul-ram"},
+        {"--no-longhaul-ram"},
+        "LongHaul: read all experts on disk once into RAM (pinned memory with CUDA), the expert cache then copies its misses from RAM\n"
+        "instead of reading the disk; the load fails if the available RAM cannot hold all experts with some headroom (default: disabled)",
+        [](common_params & params, bool value) {
+            params.longhaul_ram = value;
+        }
+    ).set_env("LLAMA_ARG_LONGHAUL_RAM"));
     add_opt(common_arg(
         {"-es", "--expert-share"}, "SHARE",
         "LongHaul: split the experts of every MoE layer over the devices, which compute them at the same time\n"

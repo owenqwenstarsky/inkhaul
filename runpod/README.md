@@ -50,6 +50,7 @@ The worker passes `-m <model> --host 127.0.0.1 --port 8081` and nothing else, so
 | Variable | Default | Meaning |
 |---|---|---|
 | `LLAMA_ARG_LONGHAUL_CACHE` | `512M` | `-lhc`, the expert cache in VRAM. The main setting: as large as VRAM allows. |
+| `LLAMA_ARG_LONGHAUL_RAM` | | `-lhr`, `1` keeps all experts in pinned RAM, misses are uploaded from it instead of read from disk. The load fails if the pod's RAM (its memory limit) cannot hold all experts plus 4 GiB or 10%. See `docs/longhaul.md`. |
 | `LLAMA_ARG_CTX_SIZE` | model's train context | `-c`. Set it, some models default to 1M. |
 | `LLAMA_ARG_CACHE_TYPE_K`, `LLAMA_ARG_CACHE_TYPE_V` | `f16` | `-ctk`, `-ctv` |
 | `LLAMA_ARG_CACHE_TYPE_K_SWA`, `LLAMA_ARG_CACHE_TYPE_V_SWA` | same as above | `-ctks`, `-ctvs` |

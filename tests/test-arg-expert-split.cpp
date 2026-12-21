@@ -1,4 +1,4 @@
-// checks how -es, -kvd and -lhcd are resolved against the devices of this machine (no model is loaded)
+// checks how -es, -kvd, -lhcd and -lhr are resolved against the devices of this machine (no model is loaded)
 // run with GGML_METAL_DEVICES=2 (or two GPUs) for the checks of the split itself
 
 #include "arg.h"
@@ -150,6 +150,36 @@ int main(void) {
     assert(parse_fails({ "-es", gpu0 + "=-1" }));
     assert(parse_fails({ "-es", gpu0 + "=abc" }));
     assert(parse_fails({ "-es", "NODEV=100" }));
+
+    // -lhr: a flag for the model, which does not change the devices; not with the tensor or expert split
+    {
+        assert(parse_ok({}, params));
+        assert(!params.longhaul_ram);
+        assert(!common_model_params_to_llama(params).longhaul_ram);
+        assert(parse_ok({ "-lhr" }, params));
+        assert(params.longhaul_ram);
+        assert(params.devices.empty());
+        assert(params.split_mode == LLAMA_SPLIT_MODE_LAYER);
+        assert(common_model_params_to_llama(params).longhaul_ram);
+        assert(parse_ok({ "--longhaul-ram", "--no-longhaul-ram" }, params));
+        assert(!params.longhaul_ram);
+        assert(parse_ok({ "-lhr", "-lhcd", gpu0 + "=1G" }, params));
+        assert(params.longhaul_ram);
+        assert(params.longhaul_cache_sizes[0] == 1ull << 30);
+        setenv("LLAMA_ARG_LONGHAUL_RAM", "1", 1);
+        assert(parse_ok({}, params));
+        assert(params.longhaul_ram);
+        unsetenv("LLAMA_ARG_LONGHAUL_RAM");
+        assert(parse_fails({ "-lhr", "-sm", "tensor" }));
+        assert(parse_fails({ "-lhr", "-es", gpu0 + "=100" }));
+        assert(parse_fails({ "-lhr", "-sm", "expert" }));
+
+        // a draft model keeps it (the experts of an MoE draft on disk get their own copy, a dense draft ignores it)
+        assert(parse_ok({ "-lhr" }, params));
+        params.speculative.draft.mparams.path = "draft.gguf";
+        assert(common_base_params_to_speculative(params).longhaul_ram);
+        params.speculative.draft.mparams.path.clear();
+    }
 
     if (n < 2) {
         printf("test-arg-expert-split: %zu device, skipping the split checks (set GGML_METAL_DEVICES=2)\n", n);

@@ -1707,6 +1707,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.kv_gpu          = params.kv_gpu;
     mparams.tokenize_on_kv_gpu = params.kv_gpu >= 0;
+    mparams.longhaul_ram    = params.longhaul_ram;
     mparams.split_mode      = params.split_mode;
     mparams.tp_attn         = params.tp_attn;
     mparams.load_mode       = params.load_mode;

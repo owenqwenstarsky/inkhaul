@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-cache.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -753,6 +754,7 @@ struct llama_model::impl {
     std::unordered_map<const ggml_tensor *, longhaul_src> longhaul;
     llama_files longhaul_files;
     std::vector<std::string> longhaul_paths; // [longhaul_files], empty if not known
+    std::unique_ptr<llama_moe_store> longhaul_store;
     bool longhaul_keep_cache = false;
     bool longhaul_mmap_read  = false;
 };
@@ -1577,7 +1579,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // the LongHaul RAM store copies the experts from the model files, so it is made once they are open (see below)
+    auto init_longhaul_store = [&]() {
+        if (!params.longhaul_ram) {
+            return;
+        }
+        std::vector<ggml_tensor *> experts;
+        for (const auto & [name, cur] : tensors_by_name) {
+            if (pimpl->longhaul.count(cur) > 0) {
+                experts.push_back(cur);
+            }
+        }
+        if (experts.empty()) {
+            LLAMA_LOG_WARN("%s: the model has no experts on disk, the LongHaul RAM store is not used\n", __func__);
+            return;
+        }
+        pimpl->longhaul_store = std::make_unique<llama_moe_store>(*this, experts, ml.no_alloc);
+    };
+
     if (ml.no_alloc) {
+        init_longhaul_store();
         return true;
     }
 
@@ -1632,6 +1653,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->longhaul_paths = std::move(ml.file_paths);
         pimpl->longhaul_paths.resize(pimpl->longhaul_files.size());
     }
+    init_longhaul_store();
 
 
     return true;
@@ -1769,6 +1791,10 @@ const std::string & llama_model::longhaul_path(size_t file) const {
     return pimpl->longhaul_paths.at(file);
 }
 
+const llama_moe_store * llama_model::longhaul_store() const {
+    return pimpl->longhaul_store.get();
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
@@ -1780,6 +1806,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
                 // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
                 llama_memory_bufs::add_breakdown(ret, ctx.get(), buf.get(), false);
             }
+        }
+    }
+    if (pimpl->longhaul_store) {
+        for (const auto & [buft, size] : pimpl->longhaul_store->memory_breakdown()) {
+            ret[buft] += size;
         }
     }
     return ret;
@@ -2420,6 +2451,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.tokenize_on_kv_gpu          =*/ false,
+        /*.longhaul_ram                =*/ false,
     };
 
     return result;
