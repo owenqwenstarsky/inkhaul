@@ -2098,6 +2098,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
         }
+        // a draft on the GPU of the LongHaul store reads its experts (if any) from the disk
+        if (std::find(result.devices.begin(), result.devices.end(), result.longhaul_store_dev) != result.devices.end()) {
+            result.longhaul_store_dev = nullptr;
+        }
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;

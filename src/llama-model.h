@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+class  llama_moe_store;
 
 // available models
 enum llm_type {
@@ -443,6 +444,8 @@ struct llama_model {
     bool longhaul_src(const ggml_tensor * t, size_t & file, size_t & offs) const;
     // the path of a model file, empty if it was opened from a FILE pointer
     const std::string & longhaul_path(size_t file) const;
+    // the copy of the LongHaul experts on another GPU (llama_model_params::longhaul_store), nullptr if none
+    const llama_moe_store * longhaul_store() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
