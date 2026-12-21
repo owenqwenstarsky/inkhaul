@@ -355,10 +355,6 @@ extern "C" {
         // (an index into the devices of the model), -1: the KV cache of each layer is on the device of the layer
         int32_t kv_gpu;
 
-        // LongHaul: a GPU that holds no layers and keeps a copy of all experts on disk, the expert caches fill their misses from it
-        // instead of the model files (NULL = none); it must not be in devices, and it is left out of the default devices
-        ggml_backend_dev_t longhaul_store;
-
         // proportion of the model (layers or rows) to offload to each GPU, size: llama_max_devices()
         // with LLAMA_SPLIT_MODE_EXPERT: the share of the experts of each MoE layer that each device computes
         const float * tensor_split;

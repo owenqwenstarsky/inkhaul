@@ -796,8 +796,7 @@ static llama_model_ptr get_model(
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
         const std::vector<std::string> & splits = {}, const float * tensor_split = nullptr, const int32_t main_gpu = 0,
-        const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT, const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO,
-        ggml_backend_dev_t longhaul_store = nullptr) {
+        const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT, const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO) {
     GGML_ASSERT((gguf_ctx != nullptr) + (file != nullptr) + !splits.empty() == 1);
     llama_model_params model_params = llama_model_default_params();
     model_params.tp_attn = tp_attn;
@@ -816,7 +815,6 @@ static llama_model_ptr get_model(
     model_params.tensor_split = tensor_split != nullptr ? tensor_split_full.data() : nullptr;
     model_params.main_gpu = main_gpu;
     model_params.lazy_mode = lazy_mode;
-    model_params.longhaul_store = longhaul_store;
 
     tensor_data_params tensor_params = { seed, stdev };
     std::vector<const char *> split_paths;
@@ -840,8 +838,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t longhaul_cache_size = 0,
         const std::vector<std::string> & splits = {}, const float * tensor_split = nullptr,
         const int32_t main_gpu = 0, const size_t * longhaul_cache_sizes = nullptr, const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT,
-        const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO, ggml_backend_dev_t longhaul_store = nullptr) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, splits, tensor_split, main_gpu, tp_attn, lazy_mode, longhaul_store);
+        const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, splits, tensor_split, main_gpu, tp_attn, lazy_mode);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1670,106 +1668,6 @@ static bool test_longhaul_expert_split(const std::string & label, const std::str
         ggml_backend_dev_t gpu, ggml_backend_dev_t gpu2, const size_t size_dev, const size_t size_min,
         const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref);
 
-static std::vector<float> get_logits_steps(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_prompt);
-
-// LongHaul with the store on gpu2: the layers on gpu, the misses copied from the copy of the experts on gpu2 instead of read from the file
-// the logits must match the reference; gpu2 as a device of the model, or as the only GPU, is an error
-static bool test_longhaul_store(const std::string & label, const std::string & path, const size_t seed, const float stdev,
-        ggml_backend_dev_t gpu, ggml_backend_dev_t gpu2, const size_t size_min, const size_t size_mid,
-        const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
-    struct store_case {
-        const char * name;
-        size_t       size;
-        const char * verify; // LLAMA_LONGHAUL_STORE_VERIFY, nullptr = default
-    };
-    const store_case cases[] = {
-        { "smallest cache",            size_min,         nullptr },
-        { "mid cache, no read back",   size_mid,         "0"     },
-        { "512 MiB",                   512ull*1024*1024, nullptr },
-    };
-    bool all_ok = true;
-    for (const store_case & sc : cases) {
-        std::string log;
-        ggml_log_callback log_cb;
-        void * log_ud;
-        llama_log_get(&log_cb, &log_ud);
-        llama_log_set([](ggml_log_level, const char * text, void * ud) { ((std::string *) ud)->append(text); }, &log);
-        set_env("LLAMA_LONGHAUL_STORE_VERIFY", sc.verify);
-
-        FILE * file = fopen(path.c_str(), "rb");
-        GGML_ASSERT(file != nullptr);
-        bool ok = true;
-        std::string detail;
-        try {
-            auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, { gpu }, LLAMA_SPLIT_MODE_LAYER, nullptr, sc.size, {}, nullptr, 0, nullptr,
-                LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_AUTO, gpu2);
-            llama_model * model = model_and_ctx.first.get();
-            for (int32_t il = 0; il < llama_model_n_layer(model); il++) {
-                if (llama_model_dev_layer(model, il) != gpu) {
-                    ok = false;
-                    detail = "layer " + std::to_string(il) + " is not on the first GPU, ";
-                    break;
-                }
-            }
-            const std::vector<float> logits       = get_logits(model, model_and_ctx.second.get(), tokens);
-            const std::vector<float> logits_steps = get_logits_steps(model, model_and_ctx.second.get(), tokens, 100);
-            const double nmse_val = std::max(nmse(logits_ref, logits), nmse(logits_ref, logits_steps));
-            char buf[32];
-            snprintf(buf, sizeof(buf), "NMSE %.2e", nmse_val);
-            detail += buf;
-            ok = ok && nmse_val <= 1e-4;
-        } catch (const std::exception & err) {
-            ok = false;
-            detail = err.what();
-        }
-        fclose(file);
-        llama_log_set(log_cb, log_ud);
-        set_env("LLAMA_LONGHAUL_STORE_VERIFY", nullptr);
-
-        // the store was read once, every miss came from it, and the file was not read after that
-        const bool verified = log.find("each chunk read back and compared") != std::string::npos;
-        if (ok && verified != (sc.verify == nullptr)) {
-            ok = false;
-            detail += ", read back " + std::string(verified ? "on" : "off");
-        }
-        if (ok && (log.find("misses copied from the store on") == std::string::npos || log.find("from the store ") == std::string::npos)) {
-            ok = false;
-            detail += ", no copies from the store in the log";
-        }
-        if (!ok) {
-            fprintf(stderr, "%s", log.c_str());
-        }
-        LOG("LongHaul %s, store on %s, %s: %s (%s)\n", label.c_str(), ggml_backend_dev_name(gpu2), sc.name, ok ? "OK" : "FAIL", detail.c_str());
-        all_ok = all_ok && ok;
-    }
-
-    // the store holds no layers
-    struct error_case {
-        const char *                    name;
-        std::vector<ggml_backend_dev_t> devs;
-        ggml_backend_dev_t              store;
-    };
-    const error_case errors[] = {
-        { "store is a second layer GPU",    { gpu, gpu2 }, gpu2 },
-        { "store is the GPU of the layers", { gpu },       gpu  },
-    };
-    for (const error_case & ec : errors) {
-        FILE * file = fopen(path.c_str(), "rb");
-        GGML_ASSERT(file != nullptr);
-        bool failed = false;
-        try {
-            get_model_and_ctx(nullptr, file, seed, stdev, ec.devs, LLAMA_SPLIT_MODE_LAYER, nullptr, size_mid, {}, nullptr, 0, nullptr,
-                LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_AUTO, ec.store);
-        } catch (const std::exception &) {
-            failed = true;
-        }
-        fclose(file);
-        LOG("LongHaul %s, store error, %s: %s\n", label.c_str(), ec.name, failed ? "OK" : "FAIL (no error)");
-        all_ok = all_ok && failed;
-    }
-    return all_ok;
-}
-
 // a file for the LongHaul test, rewritten from the file saved from the in-memory model
 struct longhaul_variant {
     const char * name;
@@ -2136,7 +2034,6 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             if (gpu2 != nullptr) {
                 all_ok = test_longhaul_two_gpus(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
                 all_ok = test_longhaul_expert_split(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), size_min, tokens, logits_ref) && all_ok;
-                all_ok = test_longhaul_store(label, path, seed, stdev, gpu, gpu2, size_min, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
             }
 
             // a cache that cannot hold the experts of one token, no cache without the test hook, and no GPU are errors
