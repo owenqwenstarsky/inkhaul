@@ -1,4 +1,4 @@
-// checks how -es, -kvd, -lhcd and -lhs are resolved against the devices of this machine (no model is loaded)
+// checks how -es, -kvd, -lhcd and -lhr are resolved against the devices of this machine (no model is loaded)
 // run with GGML_METAL_DEVICES=2 (or two GPUs) for the checks of the split itself
 
 #include "arg.h"
@@ -151,14 +151,34 @@ int main(void) {
     assert(parse_fails({ "-es", gpu0 + "=abc" }));
     assert(parse_fails({ "-es", "NODEV=100" }));
 
-    // -lhs: a local GPU that holds no layers, so it needs another GPU
-    assert(parse_fails({ "-lhs", "NODEV" }));
-    assert(parse_fails({ "-lhs", gpu0, "-dev", gpu0 }));
-    assert(parse_fails({ "-lhs", gpu0, "-sm", "tensor" }));
-    assert(parse_fails({ "-lhs", gpu0, "-es", gpu0 + "=100" }));
-    assert(parse_fails({ "-lhs", gpu0, "-sm", "expert" }));
-    if (n == 1) {
-        assert(parse_fails({ "-lhs", gpu0 }));
+    // -lhr: a flag for the model, which does not change the devices; not with the tensor or expert split
+    {
+        assert(parse_ok({}, params));
+        assert(!params.longhaul_ram);
+        assert(!common_model_params_to_llama(params).longhaul_ram);
+        assert(parse_ok({ "-lhr" }, params));
+        assert(params.longhaul_ram);
+        assert(params.devices.empty());
+        assert(params.split_mode == LLAMA_SPLIT_MODE_LAYER);
+        assert(common_model_params_to_llama(params).longhaul_ram);
+        assert(parse_ok({ "--longhaul-ram", "--no-longhaul-ram" }, params));
+        assert(!params.longhaul_ram);
+        assert(parse_ok({ "-lhr", "-lhcd", gpu0 + "=1G" }, params));
+        assert(params.longhaul_ram);
+        assert(params.longhaul_cache_sizes[0] == 1ull << 30);
+        setenv("LLAMA_ARG_LONGHAUL_RAM", "1", 1);
+        assert(parse_ok({}, params));
+        assert(params.longhaul_ram);
+        unsetenv("LLAMA_ARG_LONGHAUL_RAM");
+        assert(parse_fails({ "-lhr", "-sm", "tensor" }));
+        assert(parse_fails({ "-lhr", "-es", gpu0 + "=100" }));
+        assert(parse_fails({ "-lhr", "-sm", "expert" }));
+
+        // a draft model keeps it (the experts of an MoE draft on disk get their own copy, a dense draft ignores it)
+        assert(parse_ok({ "-lhr" }, params));
+        params.speculative.draft.mparams.path = "draft.gguf";
+        assert(common_base_params_to_speculative(params).longhaul_ram);
+        params.speculative.draft.mparams.path.clear();
     }
 
     if (n < 2) {
@@ -255,33 +275,6 @@ int main(void) {
         const common_params draft_d1 = common_base_params_to_speculative(params);
         assert(draft_d1.split_mode == LLAMA_SPLIT_MODE_LAYER);
         assert(devices_of(draft_d1).size() == 1 && devices_of(draft_d1)[0] == devs[1]);
-    }
-
-    // -lhs: the store is left out of the devices of the model, the other device options do not see it
-    {
-        assert(parse_ok({ "-lhs", d1 }, params));
-        assert(params.longhaul_store_dev == devs[1]);
-        assert(params.devices.empty());
-        assert(parse_ok({ "-lhs", d1, "-dev", d0 }, params));
-        assert(params.longhaul_store_dev == devs[1]);
-        assert(parse_fails({ "-lhs", d1, "-dev", d0 + "," + d1 }));
-        assert(parse_ok({ "-lhs", d1, "-lhcd", d0 + "=1G" }, params));
-        for (ggml_backend_dev_t dev : devices_of(params)) {
-            assert(dev != devs[1]);
-        }
-        assert(parse_fails({ "-lhs", d1, "-lhcd", d1 + "=1G" }));
-        setenv("LLAMA_ARG_LONGHAUL_STORE", d1.c_str(), 1);
-        assert(parse_ok({}, params));
-        assert(params.longhaul_store_dev == devs[1]);
-        unsetenv("LLAMA_ARG_LONGHAUL_STORE");
-        assert(common_model_params_to_llama(params).longhaul_store == devs[1]);
-
-        // a draft model keeps the store, unless it runs on the GPU of the store
-        assert(parse_ok({ "-lhs", d1 }, params));
-        params.speculative.draft.mparams.path = "draft.gguf";
-        assert(common_base_params_to_speculative(params).longhaul_store_dev == devs[1]);
-        params.speculative.draft.devices = { devs[1], nullptr };
-        assert(common_base_params_to_speculative(params).longhaul_store_dev == nullptr);
     }
 
     // invalid splits

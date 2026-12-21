@@ -155,32 +155,6 @@ int64_t llama_time_us(void) {
 
 // returns true on success
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
-    ggml_backend_dev_t store = params.longhaul_store;
-    if (store != nullptr) {
-        const auto type = ggml_backend_dev_type(store);
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(store);
-        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            LLAMA_LOG_ERROR("%s: the LongHaul store %s is not a GPU\n", __func__, ggml_backend_dev_name(store));
-            return false;
-        }
-        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "RPC") == 0) {
-            LLAMA_LOG_ERROR("%s: the LongHaul store %s is an RPC device, it must be a local GPU\n", __func__, ggml_backend_dev_name(store));
-            return false;
-        }
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR || params.split_mode == LLAMA_SPLIT_MODE_EXPERT) {
-            LLAMA_LOG_ERROR("%s: the LongHaul store needs split_mode = layer or none\n", __func__);
-            return false;
-        }
-        if (params.devices) {
-            for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
-                if (*dev == store) {
-                    LLAMA_LOG_ERROR("%s: the LongHaul store %s must not be a device of the model, leave it out of the devices\n", __func__, ggml_backend_dev_name(store));
-                    return false;
-                }
-            }
-        }
-    }
-
     // create list of devices to use with this model
     if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         // one meta device over the given devices, or over all GPUs (RPC first, like the other modes)
@@ -244,9 +218,6 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (dev == store) {
-                continue;
-            }
             switch (ggml_backend_dev_type(dev)) {
                 case GGML_BACKEND_DEVICE_TYPE_CPU:
                 case GGML_BACKEND_DEVICE_TYPE_ACCEL:
@@ -367,23 +338,6 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
     if (params.split_mode == LLAMA_SPLIT_MODE_EXPERT && (params.main_gpu < 0 || params.main_gpu >= (int) model->devices.size())) {
         LLAMA_LOG_ERROR("%s: invalid value for main_gpu with split_mode = expert: %d (available devices: %zu)\n", __func__, params.main_gpu, model->devices.size());
         return false;
-    }
-
-    if (store != nullptr) {
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(store, &props);
-        // a second handle of the same GPU (same device id) would hold the store and the layers in one memory
-        for (const auto & dev : model->devices) {
-            ggml_backend_dev_props d_props;
-            ggml_backend_dev_get_props(dev.dev, &d_props);
-            if (props.device_id && d_props.device_id && strcmp(props.device_id, d_props.device_id) == 0) {
-                LLAMA_LOG_ERROR("%s: the LongHaul store %s is the same GPU as %s (id %s), use a second GPU\n", __func__,
-                        ggml_backend_dev_name(store), ggml_backend_dev_name(dev.dev), props.device_id);
-                return false;
-            }
-        }
-        LLAMA_LOG_INFO("%s: LongHaul store on device %s (%s) - %zu MiB free, it holds no layers\n", __func__,
-                ggml_backend_dev_name(store), ggml_backend_dev_description(store), props.memory_free/1024/1024);
     }
 
     for (const auto & dev : model->devices) {

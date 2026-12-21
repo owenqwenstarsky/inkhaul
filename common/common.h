@@ -603,15 +603,12 @@ struct common_params {
 
     size_t longhaul_cache_size = 512ull*1024*1024; // LongHaul: cache size in bytes for the experts kept on disk
     std::vector<size_t> longhaul_cache_sizes;      // LongHaul: cache size per device (llama_max_devices() entries, 0 = from longhaul_cache_size), empty if none set
+    bool longhaul_ram = false;                     // LongHaul: keep a copy of all experts on disk in RAM, the cache misses are copied from it (-lhr)
 
     // LongHaul expert split, as given on the command line, resolved to split_mode, tensor_split, main_gpu and devices after parsing
     std::string expert_share;           // -es
     std::string kv_device;              // -kvd
     std::string longhaul_cache_devices; // -lhcd
-
-    // -lhs DEV: the GPU that holds a copy of all experts on disk and no layers, resolved after parsing
-    std::string        longhaul_store;
-    ggml_backend_dev_t longhaul_store_dev = nullptr;
 
     // --kv-remote DEV: the RPC device that holds the KV cache and runs the attention of the full-attention layers, and tokenizes;
     // resolved after parsing to kv_gpu, an index into devices

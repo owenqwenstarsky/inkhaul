@@ -1577,9 +1577,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // the LongHaul store copies the experts from the model files, so it is made once they are open (see below)
+    // the LongHaul RAM store copies the experts from the model files, so it is made once they are open (see below)
     auto init_longhaul_store = [&]() {
-        if (params.longhaul_store == nullptr) {
+        if (!params.longhaul_ram) {
             return;
         }
         std::vector<ggml_tensor *> experts;
@@ -1589,10 +1589,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         if (experts.empty()) {
-            LLAMA_LOG_WARN("%s: the model has no experts on disk, the LongHaul store on %s is not used\n", __func__, ggml_backend_dev_name(params.longhaul_store));
+            LLAMA_LOG_WARN("%s: the model has no experts on disk, the LongHaul RAM store is not used\n", __func__);
             return;
         }
-        pimpl->longhaul_store = std::make_unique<llama_moe_store>(*this, params.longhaul_store, experts, ml.no_alloc);
+        pimpl->longhaul_store = std::make_unique<llama_moe_store>(*this, experts, ml.no_alloc);
     };
 
     if (ml.no_alloc) {
@@ -2409,7 +2409,6 @@ llama_model_params llama_model_default_params() {
         /*.tp_attn                     =*/ LLAMA_TP_ATTN_SPLIT,
         /*.main_gpu                    =*/ 0,
         /*.kv_gpu                      =*/ -1,
-        /*.longhaul_store              =*/ nullptr,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
@@ -2420,6 +2419,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.tokenize_on_kv_gpu          =*/ false,
+        /*.longhaul_ram                =*/ false,
     };
 
     return result;

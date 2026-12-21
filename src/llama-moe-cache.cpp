@@ -28,6 +28,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
+
 namespace {
 
 // persistent threads for the disk reads of the cache misses, so that the SSD sees several reads at once
@@ -358,7 +363,7 @@ struct llama_moe_cache::impl {
         size_t  bytes   = 0;
         size_t  bytes_server = 0; // read by RPC servers from their copies of the model files
         size_t  bytes_pf = 0;     // of the local reads, done ahead by the prefetch
-        size_t  bytes_store = 0;  // of the local reads, copied from the LongHaul store
+        size_t  bytes_store = 0;  // of the local reads, copied from the RAM store (--longhaul-ram)
         int64_t read_us = 0;      // of the local reads
         size_t  n_used  = 0;      // selected experts (with repeats) that the device computed
     };
@@ -371,7 +376,7 @@ struct llama_moe_cache::impl {
         std::string name; // of the device, the stats at exit come after the backends are freed
         bool is_rpc = false;
         bool gate_safe = false; // the copy of a slot map uses plain memory copies only, so it can run while the split waits (see can_gate)
-        bool from_store = false; // the misses are copied from the LongHaul store, not read from the model files
+        bool from_store = false; // the misses are copied from the RAM store (--longhaul-ram), not read from the model files
         size_t host_bytes = 0; // experts on disk of the layers it caches (the owned ones with the expert split)
         double split = 0.0;    // share of the budget
         bool   named = false;  // its budget is set by the per-device sizes
@@ -525,12 +530,8 @@ struct llama_moe_cache::impl {
     std::mutex set_mtx; // the uploads to the banks, the backends do not promise concurrent set_tensor
     prefetch pf;
 
-    // the LongHaul store: the copies of all experts on another GPU, and views of the runs copied by one copy()
+    // the RAM store (--longhaul-ram): the copies of all experts in host memory
     const llama_moe_store * store = nullptr;
-    ggml_context_ptr store_ctx;
-    size_t store_ctx_views = 0;
-    std::vector<const ggml_tensor *> store_srcs;
-    std::vector<ggml_tensor *> store_dsts;
 
     decltype(ggml_backend_rpc_dev_set_tensors_from_file) * rpc_set_from_file = nullptr;
     std::vector<ggml_backend_rpc_file_read> server_reads;
@@ -646,18 +647,10 @@ struct llama_moe_cache::impl {
             init_split_expert(backends);
         }
 
-        // an RPC device keeps its own path for the misses (its server or this host reads the model files)
+        // the devices whose misses come from the RAM store are set after open_server_files()
         store = model.longhaul_store();
-        if (store != nullptr) {
-            if (split_expert) {
-                throw std::runtime_error("LongHaul: the store does not support the expert split");
-            }
-            for (device & d : devices) {
-                if (ggml_backend_get_device(d.backend) == store->dev()) {
-                    throw std::runtime_error(format("LongHaul: the store %s must not cache layers", d.name.c_str()));
-                }
-                d.from_store = !d.is_rpc;
-            }
+        if (store != nullptr && split_expert) {
+            throw std::runtime_error("LongHaul: the RAM store (--longhaul-ram) does not support the expert split");
         }
 
         // cache the layers whose experts are on disk, on the device the layer is assigned to
@@ -715,7 +708,7 @@ struct llama_moe_cache::impl {
             layers[il].experts = experts;
             for (const ggml_tensor * t : experts) {
                 if (store != nullptr && store->get(t) == nullptr) {
-                    throw std::runtime_error(format("LongHaul: %s is not in the store", t->name));
+                    throw std::runtime_error(format("LongHaul: %s is not in the RAM store", t->name));
                 }
             }
 
@@ -1003,6 +996,11 @@ struct llama_moe_cache::impl {
             }
 
             open_server_files();
+
+            // an RPC server that reads its own copies of the model files keeps doing so
+            for (device & d : devices) {
+                d.from_store = store != nullptr && d.server_files.empty();
+            }
         }
 
         // the gated copy gets the selected experts and sets the slot map (compute buffers of the backend) and the banks:
@@ -1011,8 +1009,7 @@ struct llama_moe_cache::impl {
             ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
             auto is_shared = reg ? (ggml_backend_buft_is_shared_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_is_shared") : nullptr;
-            // a copy from the store may queue work on the device (e.g. a blit), so it does not run while the split waits
-            d.gate_safe = !d.is_rpc && d.server_files.empty() && !d.from_store && is_shared != nullptr &&
+            d.gate_safe = !d.is_rpc && d.server_files.empty() && is_shared != nullptr &&
                 is_shared(d.buft) && is_shared(ggml_backend_get_default_buffer_type(d.backend));
         }
 
@@ -1035,10 +1032,9 @@ struct llama_moe_cache::impl {
             if (d.host_bytes == 0) {
                 continue;
             }
-            const std::string from_store = d.from_store ? format(", misses copied from the store on %s", ggml_backend_dev_name(store->dev())) : "";
             LLAMA_LOG_INFO("llama_moe_cache: %10s LongHaul cache size = %8.2f MiB for %.2f MiB of experts on disk, %d I/O threads, %d tokens reserved per group%s%s\n",
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, io_pool ? io_pool->n_threads() : 0, d.n_ubatch_reserved,
-                d.server_files.empty() ? "" : ", read by the server", from_store.c_str());
+                d.server_files.empty() ? "" : ", read by the server", d.from_store ? ", misses copied from RAM" : "");
             if (split_expert) {
                 LLAMA_LOG_INFO("llama_moe_cache: %10s share %.1f%%, %d of %u experts per layer\n",
                     ggml_backend_buft_name(d.buft), 100.0*d.share, d.n_owned, model.hparams.n_expert);
@@ -1481,54 +1477,48 @@ struct llama_moe_cache::impl {
         return src != nullptr ? job.size : 0;
     }
 
-    // copies the experts of fills from the store to the banks of group g, consecutive experts going to consecutive slots in one run
+    // copies the experts of fills from the RAM store to the banks of group g, consecutive experts going to consecutive slots in one run
+    // plain memory copies on the I/O threads if the banks are host memory (direct), else uploads queued on the device
     // the copies are done when this returns; returns the bytes
-    size_t copy_from_store(const layer & l, const group & g) {
-        const size_t n_views = 2*fills.size()*l.experts.size();
-        if (n_views == 0) {
-            return 0;
-        }
-        if (n_views > store_ctx_views) {
-            store_ctx_views = std::max(n_views, 2*store_ctx_views);
-            ggml_init_params params = {
-                /*.mem_size   =*/ store_ctx_views*ggml_tensor_overhead(),
-                /*.mem_buffer =*/ nullptr,
-                /*.no_alloc   =*/ true,
-            };
-            store_ctx.reset(ggml_init(params));
-            if (!store_ctx) {
-                throw std::runtime_error("failed to create the context of the LongHaul store copies");
-            }
-        } else {
-            ggml_reset(store_ctx.get());
-        }
-        ggml_context * ctx = store_ctx.get();
-
+    size_t copy_from_store(const layer & l, const group & g, const device & d, bool direct) {
+        jobs.clear();
         size_t bytes = 0;
-        store_srcs.clear();
-        store_dsts.clear();
         for (size_t ie = 0; ie < l.experts.size(); ++ie) {
-            ggml_tensor * src  = store->get(l.experts[ie]);
-            ggml_tensor * bank = g.banks[ie];
-            GGML_ASSERT(src != nullptr && src->type == bank->type && src->nb[1] == bank->nb[1] && src->nb[2] == bank->nb[2]);
-            const size_t expert_size = src->nb[2];
+            const ggml_tensor * w    = l.experts[ie];
+            ggml_tensor       * bank = g.banks[ie];
+            const size_t expert_size = w->nb[2];
+            // the direct copies are split so that the threads share the work
+            const size_t max_run = direct ? std::max<size_t>(1, staging_thread_size/expert_size) : SIZE_MAX;
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                while (i + n < fills.size() && n < max_run && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_tensor * vs = ggml_view_3d(ctx, src,  src->ne[0],  src->ne[1],  n, src->nb[1],  src->nb[2],  fills[i].expert*expert_size);
-                ggml_tensor * vd = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], fills[i].slot*expert_size);
-                if (ggml_backend_view_init(vs) != GGML_STATUS_SUCCESS || ggml_backend_view_init(vd) != GGML_STATUS_SUCCESS) {
-                    throw std::runtime_error("failed to init the views of a LongHaul store copy");
-                }
-                store_srcs.push_back(vs);
-                store_dsts.push_back(vd);
+                jobs.push_back({ w, bank, fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size });
                 bytes += n*expert_size;
                 i += n;
             }
         }
-        ggml_backend_tensor_copy_n(store_srcs.data(), store_dsts.data(), store_srcs.size());
+        auto src_of = [&](const read_job & job) {
+            const ggml_tensor * t = store->get(job.w);
+            GGML_ASSERT(t != nullptr && t->data != nullptr && job.offs_src + job.size <= ggml_nbytes(t));
+            return (const uint8_t *) t->data + job.offs_src;
+        };
+        if (direct) {
+            io_pool->run(jobs.size(), [&](size_t j, int) {
+                const read_job & job = jobs[j];
+                memcpy((uint8_t *) job.bank->data + job.offs_dst, src_of(job), job.size);
+            });
+            return bytes;
+        }
+        // the store outlives the copies, so they can be queued and waited for once
+        // an RPC server runs the uploads in order with its graph computes, so it needs no wait
+        for (const read_job & job : jobs) {
+            ggml_backend_tensor_set_async(d.backend, job.bank, src_of(job), job.offs_dst, job.size);
+        }
+        if (!d.is_rpc) {
+            ggml_backend_synchronize(d.backend);
+        }
         return bytes;
     }
 
@@ -1709,7 +1699,7 @@ struct llama_moe_cache::impl {
         size_t bytes = 0;
         std::atomic<size_t> bytes_pf = 0;
         if (d.from_store) {
-            bytes = copy_from_store(l, g);
+            bytes = copy_from_store(l, g, d, d.gate_safe);
         } else {
             // the background reads of the guessed experts of this layer: no new ones, the done ones are used, the others are read here
             io_pool->cancel_background();
@@ -1864,7 +1854,7 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu, hit rate = %.2f%%, read = %.2f MiB, local %.2f MiB in %.2f s (%.1f MiB/s)%s%s\n",
                 name, st.hits, st.misses, 100.0*st.hits/n, mib, mib_local, st.read_us/1e6, st.read_us > 0 ? mib_local/(st.read_us/1e6) : 0.0,
                 st.bytes_pf > 0 ? format(", read ahead %.2f MiB (%.1f%%)", mib_pf, 100.0*mib_pf/mib_local).c_str() : "",
-                st.bytes_store > 0 ? format(", from the store %.2f MiB", mib_store).c_str() : "");
+                st.bytes_store > 0 ? format(", from RAM %.2f MiB", mib_store).c_str() : "");
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
@@ -2030,38 +2020,127 @@ llama_perf_moe_cache_data llama_moe_cache::get_stats() const {
     return res;
 }
 
-struct llama_moe_store::impl {
-    static constexpr size_t chunk_size = 8ull*1024*1024;   // of the reads at load, per I/O thread
-    static constexpr size_t headroom   = 256ull*1024*1024; // free memory the device keeps besides the store
-    static constexpr size_t test_size  = 64ull*1024*1024;  // of the copy that measures the link to a device of the model
+// the host memory that can be used without swapping (free and reclaimable) and the total, 0 if unknown
+// a container's memory limit (cgroup v2 or v1) caps both
+static void llama_moe_store_host_memory(size_t & avail, size_t & total) {
+    avail = 0;
+    total = 0;
+#if defined(__linux__)
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            unsigned long long kib = 0;
+            if (sscanf(line, "MemTotal: %llu kB", &kib) == 1) {
+                total = (size_t) kib*1024;
+            } else if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+                avail = (size_t) kib*1024;
+            }
+        }
+        fclose(f);
+    }
+    // the limit, the usage and the page cache that can be dropped, from the cgroup files
+    auto read_u64 = [](const char * path, unsigned long long & v) {
+        FILE * f = fopen(path, "r");
+        if (f == nullptr) {
+            return false;
+        }
+        const bool ok = fscanf(f, "%llu", &v) == 1; // "max" (no limit) does not parse
+        fclose(f);
+        return ok;
+    };
+    auto read_stat = [](const char * path, const char * key, unsigned long long & v) {
+        FILE * f = fopen(path, "r");
+        if (f == nullptr) {
+            return false;
+        }
+        char name[128];
+        unsigned long long x = 0;
+        bool found = false;
+        while (fscanf(f, "%127s %llu", name, &x) == 2) {
+            if (strcmp(name, key) == 0) {
+                v = x;
+                found = true;
+                break;
+            }
+        }
+        fclose(f);
+        return found;
+    };
+    unsigned long long limit = 0;
+    unsigned long long usage = 0;
+    unsigned long long cache = 0;
+    bool has_limit = false;
+    if (read_u64("/sys/fs/cgroup/memory.max", limit) && read_u64("/sys/fs/cgroup/memory.current", usage)) {
+        read_stat("/sys/fs/cgroup/memory.stat", "inactive_file", cache);
+        has_limit = true;
+    } else if (read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes", limit) && read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes", usage)) {
+        read_stat("/sys/fs/cgroup/memory/memory.stat", "total_inactive_file", cache);
+        has_limit = true;
+    }
+    if (has_limit && limit > 0 && (total == 0 || limit < total)) {
+        const unsigned long long used = usage > cache ? usage - cache : 0;
+        const size_t avail_cg = limit > used ? (size_t) (limit - used) : 0;
+        total = (size_t) limit;
+        avail = avail != 0 ? std::min(avail, avail_cg) : avail_cg;
+    }
+#elif defined(__APPLE__)
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
+        total = (size_t) memsize;
+    }
+    mach_port_t host = mach_host_self();
+    vm_size_t page = 0;
+    vm_statistics64_data_t vm = {};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host, &page) == KERN_SUCCESS && host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vm, &count) == KERN_SUCCESS) {
+        avail = ((size_t) vm.free_count + (size_t) vm.inactive_count)*page;
+    }
+    mach_port_deallocate(mach_task_self(), host);
+#endif
+    // the CPU device (on Windows the available physical memory)
+    if (avail == 0 || total == 0) {
+        if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+            size_t free_cpu  = 0;
+            size_t total_cpu = 0;
+            ggml_backend_dev_memory(cpu, &free_cpu, &total_cpu);
+            avail = avail != 0 ? avail : free_cpu;
+            total = total != 0 ? total : total_cpu;
+        }
+    }
+}
 
-    ggml_backend_dev_t dev = nullptr;
+struct llama_moe_store::impl {
+    static constexpr size_t chunk_size   = 8ull*1024*1024;          // of the reads at load, per I/O thread
+    static constexpr size_t headroom_min = 4ull*1024*1024*1024;     // host memory kept free besides the store, or 10% of the total if more
+    static constexpr size_t test_size    = 64ull*1024*1024;         // of the copy that measures the link to a device of the model
+
     ggml_backend_buffer_type_t buft = nullptr;
     bool no_alloc = false;
     ggml_context_ptr ctx;
     ggml_backend_buffer_ptr buf;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> copies;
 
-    void load(const llama_model & model, const std::vector<ggml_tensor *> & tensors, size_t n_bytes);
+    // pinned: how much of the store is pinned, empty if no device has pinned memory
+    void load(const llama_model & model, const std::vector<ggml_tensor *> & tensors, size_t n_bytes, const std::string & pinned);
 
-    // bytes per second of a copy from this device to a temporary buffer of dst, 0 if it cannot be measured
+    // bytes per second of an upload from a buffer of buft to a temporary buffer of dst, 0 if it cannot be measured
     double measure_copy(ggml_backend_dev_t dst) const;
 };
 
-void llama_moe_store::impl::load(const llama_model & model, const std::vector<ggml_tensor *> & tensors, size_t n_bytes) {
-    const char * name = ggml_backend_dev_name(dev);
-
+void llama_moe_store::impl::load(const llama_model & model, const std::vector<ggml_tensor *> & tensors, size_t n_bytes, const std::string & pinned) {
     struct job {
         const ggml_tensor * w;
-        ggml_tensor *       t;
+        uint8_t *           dst;
         size_t              offs;
         size_t              size;
     };
     std::vector<job> jobs;
     for (const ggml_tensor * w : tensors) {
         const size_t size = ggml_nbytes(w);
+        uint8_t * data = (uint8_t *) copies.at(w)->data;
         for (size_t offs = 0; offs < size; offs += chunk_size) {
-            jobs.push_back({ w, copies.at(w), offs, std::min(chunk_size, size - offs) });
+            jobs.push_back({ w, data + offs, offs, std::min(chunk_size, size - offs) });
         }
     }
 
@@ -2069,52 +2148,18 @@ void llama_moe_store::impl::load(const llama_model & model, const std::vector<gg
     if (const char * env = getenv("LLAMA_LONGHAUL_IO_THREADS"); env != nullptr && *env != '\0') {
         n_threads = std::clamp(atoi(env), 1, 64);
     }
-    // LLAMA_LONGHAUL_STORE_VERIFY=0: do not read back each chunk to compare it with the file
-    const char * env_verify = getenv("LLAMA_LONGHAUL_STORE_VERIFY");
-    const bool verify = env_verify == nullptr || atoi(env_verify) != 0;
 
-    // pinned memory makes the uploads to a discrete GPU faster; with verify each thread has a second buffer for the read back
-    const size_t stride = chunk_size*(verify ? 2 : 1);
-    ggml_backend_buffer_ptr staging_buf;
-    std::vector<uint8_t> staging_mem;
-    uint8_t * base = nullptr;
-    if (ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev)) {
-        staging_buf.reset(ggml_backend_buft_alloc_buffer(buft_host, stride*n_threads));
-        if (staging_buf) {
-            base = (uint8_t *) ggml_backend_buffer_get_base(staging_buf.get());
-        }
-    }
-    if (base == nullptr) {
-        staging_mem.resize(stride*n_threads);
-        base = staging_mem.data();
-    }
-
-    LLAMA_LOG_INFO("llama_moe_store: reading %.2f GiB of experts into %s with %d I/O threads%s\n",
-        n_bytes/1024.0/1024.0/1024.0, name, n_threads, verify ? ", each chunk read back and compared" : "");
+    LLAMA_LOG_INFO("llama_moe_store: reading %.2f GiB of experts into RAM with %d I/O threads\n", n_bytes/1024.0/1024.0/1024.0, n_threads);
 
     moe_cache_io_pool pool(n_threads);
-    std::mutex mtx; // the uploads, the backends do not promise concurrent set_tensor
     std::atomic<size_t>  done    = 0;
     std::atomic<int64_t> read_us = 0;
     const int64_t t_start_us = ggml_time_us();
-    pool.run(jobs.size(), [&](size_t j, int thread) {
+    pool.run(jobs.size(), [&](size_t j, int) {
         const job & jb = jobs[j];
-        uint8_t * data = base + thread*stride;
-
         const int64_t t_read_us = ggml_time_us();
-        model.longhaul_read(jb.w, data, jb.offs, jb.size);
+        model.longhaul_read(jb.w, jb.dst, jb.offs, jb.size);
         read_us += ggml_time_us() - t_read_us;
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            ggml_backend_tensor_set(jb.t, data, jb.offs, jb.size);
-            if (verify) {
-                ggml_backend_tensor_get(jb.t, data + chunk_size, jb.offs, jb.size);
-            }
-        }
-        if (verify && memcmp(data, data + chunk_size, jb.size) != 0) {
-            throw std::runtime_error(format("the LongHaul store: %zu bytes of %s at offset %zu read back from %s differ from the model file",
-                jb.size, jb.w->name, jb.offs, name));
-        }
 
         const size_t prev = done.fetch_add(jb.size);
         if ((prev*10)/n_bytes != ((prev + jb.size)*10)/n_bytes) {
@@ -2126,25 +2171,26 @@ void llama_moe_store::impl::load(const llama_model & model, const std::vector<gg
     // the read speed of the disk, as if the threads read one after another
     const double read_s = read_us/1e6/n_threads;
     const double disk_bps = read_s > 0.0 ? n_bytes/read_s : 0.0;
-    LLAMA_LOG_INFO("llama_moe_store: %s holds %.2f GiB of experts, loaded in %.1f s, disk read about %.0f MiB/s\n",
-        name, n_bytes/1024.0/1024.0/1024.0, t_s, disk_bps/1024.0/1024.0);
+    LLAMA_LOG_INFO("llama_moe_store: RAM holds %.2f GiB of experts%s, loaded in %.1f s, disk read about %.0f MiB/s\n",
+        n_bytes/1024.0/1024.0/1024.0, pinned.c_str(), t_s, disk_bps/1024.0/1024.0);
 
-    // the store helps only if a copy to the devices of the model is faster than a read from the disk
+    // the store helps only if an upload to the devices of the model is faster than a read from the disk
     for (const llama_device & ld : model.devices) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ld.dev);
         if (ld.is_meta || (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "RPC") == 0)) {
             continue;
         }
+        const char * name = ggml_backend_dev_name(ld.dev);
         const double bps = measure_copy(ld.dev);
         if (bps <= 0.0) {
-            LLAMA_LOG_WARN("llama_moe_store: could not measure the copies from %s to %s\n", name, ggml_backend_dev_name(ld.dev));
+            LLAMA_LOG_WARN("llama_moe_store: could not measure the copies from RAM to %s\n", name);
             continue;
         }
-        LLAMA_LOG_INFO("llama_moe_store: copies from %s to %s: %.1f GiB/s\n", name, ggml_backend_dev_name(ld.dev), bps/1024.0/1024.0/1024.0);
+        LLAMA_LOG_INFO("llama_moe_store: copies from RAM to %s: %.1f GiB/s\n", name, bps/1024.0/1024.0/1024.0);
         if (disk_bps > 0.0 && bps < disk_bps) {
-            LLAMA_LOG_WARN("llama_moe_store: the copies from %s to %s (%.1f GiB/s) are slower than the disk (%.1f GiB/s), so the store does not help; "
-                "check the PCIe links of the GPUs (nvidia-smi topo -m), GGML_CUDA_P2P=1 enables direct copies between them\n",
-                name, ggml_backend_dev_name(ld.dev), bps/1024.0/1024.0/1024.0, disk_bps/1024.0/1024.0/1024.0);
+            LLAMA_LOG_WARN("llama_moe_store: the copies from RAM to %s (%.1f GiB/s) are slower than the disk (%.1f GiB/s), so the RAM store does not help; "
+                "check the PCIe link of the GPU (nvidia-smi -q) and that the store is in pinned memory\n",
+                name, bps/1024.0/1024.0/1024.0, disk_bps/1024.0/1024.0/1024.0);
         }
     }
 }
@@ -2171,24 +2217,21 @@ double llama_moe_store::impl::measure_copy(ggml_backend_dev_t dst) const {
     }
     ggml_backend_buffer_clear(buf_src.get(), 0);
 
-    // the first copy sets up the link
-    ggml_backend_tensor_copy(src, out);
+    // the first upload sets up the link
+    ggml_backend_tensor_set(out, src->data, 0, test_size);
     const int n_copies = 4;
     const int64_t t_start_us = ggml_time_us();
     for (int i = 0; i < n_copies; ++i) {
-        ggml_backend_tensor_copy(src, out);
+        ggml_backend_tensor_set(out, src->data, 0, test_size);
     }
     const int64_t t_us = ggml_time_us() - t_start_us;
     return t_us > 0 ? (double) n_copies*test_size/(t_us/1e6) : 0.0;
 }
 
-llama_moe_store::llama_moe_store(const llama_model & model, ggml_backend_dev_t dev, const std::vector<ggml_tensor *> & tensors, bool no_alloc) :
+llama_moe_store::llama_moe_store(const llama_model & model, const std::vector<ggml_tensor *> & tensors, bool no_alloc) :
         pimpl(new impl) {
     impl & s = *pimpl;
-    s.dev      = dev;
-    s.buft     = ggml_backend_dev_buffer_type(dev);
     s.no_alloc = no_alloc;
-    const char * name = ggml_backend_dev_name(dev);
 
     ggml_init_params params = {
         /*.mem_size   =*/ tensors.size()*ggml_tensor_overhead(),
@@ -2197,55 +2240,94 @@ llama_moe_store::llama_moe_store(const llama_model & model, ggml_backend_dev_t d
     };
     s.ctx.reset(ggml_init(params));
     if (!s.ctx) {
-        throw std::runtime_error("failed to create the LongHaul store context");
+        throw std::runtime_error("failed to create the LongHaul RAM store context");
     }
 
-    const size_t max_size = ggml_backend_buft_get_max_size(s.buft);
     size_t n_bytes = 0;
     for (const ggml_tensor * w : tensors) {
         if (!ggml_is_contiguous(w) || s.copies.count(w) > 0) {
-            throw std::runtime_error(format("the LongHaul store: %s is not contiguous or given twice", w->name));
+            throw std::runtime_error(format("the LongHaul RAM store: %s is not contiguous or given twice", w->name));
         }
         ggml_tensor * t = ggml_new_tensor(s.ctx.get(), w->type, GGML_MAX_DIMS, w->ne);
         ggml_format_name(t, "store.%s", w->name);
         for (int i = 0; i < GGML_MAX_DIMS; ++i) {
             GGML_ASSERT(t->nb[i] == w->nb[i]);
         }
-        if (ggml_backend_buft_get_alloc_size(s.buft, t) > max_size) {
-            throw std::runtime_error(format("the LongHaul store: %s (%.2f MiB) is larger than the largest buffer of %s (%.2f MiB)",
-                w->name, ggml_nbytes(w)/1024.0/1024.0, name, max_size/1024.0/1024.0));
-        }
         s.copies[w] = t;
         n_bytes += ggml_nbytes(w);
     }
 
-    // the whole store or nothing: a partial copy would still read from the disk
-    const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(s.ctx.get(), s.buft);
-    size_t free  = 0;
-    size_t total = 0;
-    ggml_backend_dev_memory(dev, &free, &total);
-    if (total == 0) {
-        LLAMA_LOG_WARN("llama_moe_store: %s does not report its memory, the size of the store is not checked\n", name);
-    } else if (need + impl::headroom > free) {
-        throw std::runtime_error(format("the LongHaul store needs %.2f GiB on %s (all %.2f GiB of experts on disk and %zu MiB of headroom), "
-            "but %s has %.2f GiB free of %.2f GiB; use a GPU with more memory or run without --longhaul-store",
-            (need + impl::headroom)/1024.0/1024.0/1024.0, name, n_bytes/1024.0/1024.0/1024.0, impl::headroom/1024/1024,
-            name, free/1024.0/1024.0/1024.0, total/1024.0/1024.0/1024.0));
+    // pinned memory of the first GPU that has it (CUDA) makes the uploads faster, else plain memory (Metal has unified memory)
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu == nullptr) {
+        throw std::runtime_error("the LongHaul RAM store needs the CPU backend");
+    }
+    ggml_backend_buffer_type_t buft_pinned = nullptr;
+    for (const llama_device & ld : model.devices) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ld.dev);
+        if (ld.is_meta || (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "RPC") == 0)) {
+            continue;
+        }
+        if ((buft_pinned = ggml_backend_dev_host_buffer_type(ld.dev)) != nullptr) {
+            break;
+        }
+    }
+    s.buft = buft_pinned != nullptr ? buft_pinned : ggml_backend_dev_buffer_type(cpu);
+    if (buft_pinned != nullptr) {
+        const size_t max_size = ggml_backend_buft_get_max_size(buft_pinned);
+        for (const auto & [w, t] : s.copies) {
+            if (ggml_backend_buft_get_alloc_size(buft_pinned, t) > max_size) {
+                LLAMA_LOG_WARN("llama_moe_store: %s (%.2f MiB) is larger than the largest buffer of %s (%.2f MiB), the store uses plain memory\n",
+                    w->name, ggml_nbytes(w)/1024.0/1024.0, ggml_backend_buft_name(buft_pinned), max_size/1024.0/1024.0);
+                s.buft = ggml_backend_dev_buffer_type(cpu);
+                break;
+            }
+        }
     }
 
-    s.buf = llama_memory_bufs::alloc_buf(s.ctx.get(), s.buft, no_alloc, "LongHaul store");
+    // the whole store or nothing: a partial copy would still read from the disk
+    const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(s.ctx.get(), s.buft);
+    size_t avail = 0;
+    size_t total = 0;
+    llama_moe_store_host_memory(avail, total);
+    // LLAMA_LONGHAUL_RAM_HEADROOM: the host memory in MiB kept free besides the store
+    size_t headroom = std::max(impl::headroom_min, total/10);
+    if (const char * env = getenv("LLAMA_LONGHAUL_RAM_HEADROOM"); env != nullptr && *env != '\0') {
+        headroom = (size_t) std::max(0LL, atoll(env))*1024*1024;
+    }
+    if (total == 0 || avail == 0) {
+        LLAMA_LOG_WARN("llama_moe_store: the host memory is not known, the size of the RAM store (%.2f GiB) is not checked\n", need/1024.0/1024.0/1024.0);
+    } else if (need + headroom > avail) {
+        throw std::runtime_error(format("the LongHaul RAM store needs %.2f GiB of RAM (all %.2f GiB of experts on disk and %.2f GiB of headroom), "
+            "but %.2f GiB of %.2f GiB is available; free some memory or run without --longhaul-ram",
+            (need + headroom)/1024.0/1024.0/1024.0, n_bytes/1024.0/1024.0/1024.0, headroom/1024.0/1024.0/1024.0,
+            avail/1024.0/1024.0/1024.0, total/1024.0/1024.0/1024.0));
+    }
+
+    s.buf = llama_memory_bufs::alloc_buf(s.ctx.get(), s.buft, no_alloc, "LongHaul RAM store");
     if (no_alloc) {
         return;
     }
-    LLAMA_LOG_INFO("llama_moe_store: %10s store buffer size = %8.2f MiB\n", ggml_backend_buft_name(s.buft), ggml_backend_buffer_get_size(s.buf.get())/1024.0/1024.0);
-    s.load(model, tensors, n_bytes);
+
+    // a pinned allocation that fails falls back to plain memory (e.g. CUDA), which still works but uploads slower
+    size_t n_pinned = 0;
+    if (buft_pinned != nullptr) {
+        for (const auto & [w, t] : s.copies) {
+            if (t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == buft_pinned) {
+                n_pinned += ggml_nbytes(t);
+            }
+        }
+        if (n_pinned < n_bytes) {
+            LLAMA_LOG_WARN("llama_moe_store: only %.2f GiB of the %.2f GiB of the RAM store is pinned (%s), the uploads of the rest are slower; "
+                "check the limits on locked memory\n", n_pinned/1024.0/1024.0/1024.0, n_bytes/1024.0/1024.0/1024.0, ggml_backend_buft_name(buft_pinned));
+        }
+    }
+    LLAMA_LOG_INFO("llama_moe_store: %10s RAM store buffer size = %8.2f MiB, %.2f GiB of RAM available before\n",
+        ggml_backend_buft_name(s.buft), ggml_backend_buffer_get_size(s.buf.get())/1024.0/1024.0, avail/1024.0/1024.0/1024.0);
+    s.load(model, tensors, n_bytes, buft_pinned != nullptr ? format(" (%.2f GiB pinned)", n_pinned/1024.0/1024.0/1024.0) : "");
 }
 
 llama_moe_store::~llama_moe_store() = default;
-
-ggml_backend_dev_t llama_moe_store::dev() const {
-    return pimpl->dev;
-}
 
 ggml_tensor * llama_moe_store::get(const ggml_tensor * w) const {
     const auto it = pimpl->copies.find(w);
