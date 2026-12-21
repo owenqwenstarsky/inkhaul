@@ -515,10 +515,16 @@ struct llama_moe_cache::impl {
     std::vector<llama_moe_cache_lru::fill> fills;
     std::vector<read_job> jobs;
     std::vector<read_job> jobs_pf; // of the guessed experts
-    std::vector<uint8_t *> staging; // [n_io_threads]
+    std::vector<uint8_t *> staging; // [n_io_threads * staging_slots_per_thread]
     size_t staging_thread_size = 0;
+    int    staging_slots_per_thread = 1;
     ggml_backend_buffer_ptr staging_buf; // pinned memory of the device if it has a host buffer type (CUDA)
     std::vector<uint8_t> staging_mem;   // else plain memory (Metal)
+    bool async_upload_enabled = false;
+    int  async_upload_dev     = -1;
+    std::vector<ggml_backend_event_t> staging_events;   // [staging.size()] when async_upload_enabled
+    std::vector<uint8_t>              staging_inflight; // [staging.size()]
+    std::vector<uint8_t>              staging_parity;   // [n_io_threads]
     std::unique_ptr<moe_cache_io_pool> io_pool;
     std::mutex set_mtx; // the uploads to the banks, the backends do not promise concurrent set_tensor
     prefetch pf;
@@ -954,26 +960,6 @@ struct llama_moe_cache::impl {
                 pf.routers.resize(layers.size());
             }
 
-            // pinned memory makes the uploads to a discrete GPU faster, the buffers are shared by all devices
-            staging_thread_size = GGML_PAD(std::max(staging_size, max_expert_size), 64);
-            uint8_t * base = nullptr;
-            ggml_backend_buffer_type_t buft_staging = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[groups[0].id].backend));
-            if (buft_staging != nullptr) {
-                staging_buf.reset(ggml_backend_buft_alloc_buffer(buft_staging, staging_thread_size*n_io_threads));
-                if (staging_buf) {
-                    base = (uint8_t *) ggml_backend_buffer_get_base(staging_buf.get());
-                } else {
-                    LLAMA_LOG_WARN("llama_moe_cache: failed to allocate %s staging buffers, using plain memory\n", ggml_backend_buft_name(buft_staging));
-                }
-            }
-            if (base == nullptr) {
-                staging_mem.resize(staging_thread_size*n_io_threads);
-                base = staging_mem.data();
-            }
-            for (int i = 0; i < n_io_threads; ++i) {
-                staging.push_back(base + i*staging_thread_size);
-            }
-
             open_server_files();
         }
 
@@ -985,6 +971,100 @@ struct llama_moe_cache::impl {
             auto is_shared = reg ? (ggml_backend_buft_is_shared_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_is_shared") : nullptr;
             d.gate_safe = !d.is_rpc && d.server_files.empty() && is_shared != nullptr &&
                 is_shared(d.buft) && is_shared(ggml_backend_get_default_buffer_type(d.backend));
+        }
+
+        if (!no_alloc) {
+            const int n_io_threads = io_pool->n_threads();
+
+            // pinned memory makes the uploads to a discrete GPU faster, the buffers are shared by all devices
+            // keep each slot at least max(8 MiB, max_expert_size) so contiguous read coalescing never shrinks
+            staging_thread_size = GGML_PAD(std::max(staging_size, max_expert_size), 64);
+
+            bool want_async = false;
+            if (const char * env = getenv("LLAMA_LONGHAUL_ASYNC_UPLOAD"); env != nullptr && *env != '\0') {
+                want_async = atoi(env) != 0;
+            }
+
+            // restrict async double-buffered H2D uploads to a single verified local CUDA device
+            int candidate_dev = -1;
+            int n_active_devs = 0;
+            for (size_t id = 0; id < devices.size(); ++id) {
+                if (devices[id].host_bytes > 0) {
+                    candidate_dev = (int) id;
+                    n_active_devs++;
+                }
+            }
+            bool cuda_async_eligible = false;
+            if (want_async && !split_expert && n_active_devs == 1 && candidate_dev >= 0) {
+                const device & cd = devices[candidate_dev];
+                ggml_backend_dev_t dev = ggml_backend_get_device(cd.backend);
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                // the CUDA async set asserts that the bank uses the default buffer type of the device
+                cuda_async_eligible = !cd.is_rpc && cd.server_files.empty() && !cd.gate_safe &&
+                    reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 &&
+                    cd.buft == ggml_backend_dev_buffer_type(dev);
+            }
+
+            uint8_t * base = nullptr;
+            ggml_backend_dev_t staging_dev = ggml_backend_get_device(devices[groups[0].id].backend);
+            ggml_backend_buffer_type_t buft_staging = ggml_backend_dev_host_buffer_type(staging_dev);
+
+            if (cuda_async_eligible && buft_staging != nullptr) {
+                const int n_slots = 2*n_io_threads;
+                ggml_backend_buffer_ptr buf_async(ggml_backend_buft_alloc_buffer(buft_staging, staging_thread_size*n_slots));
+                // CUDA host buffer allocation silently falls back to plain CPU memory if pinned allocation fails
+                const bool is_pinned = buf_async && ggml_backend_buffer_get_type(buf_async.get()) == buft_staging;
+                if (is_pinned) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(devices[candidate_dev].backend);
+                    std::vector<ggml_backend_event_t> events;
+                    events.reserve(n_slots);
+                    bool events_ok = true;
+                    for (int i = 0; i < n_slots; ++i) {
+                        ggml_backend_event_t ev = ggml_backend_event_new(dev);
+                        if (ev == nullptr) {
+                            events_ok = false;
+                            break;
+                        }
+                        events.push_back(ev);
+                    }
+                    if (events_ok) {
+                        staging_buf              = std::move(buf_async);
+                        base                     = (uint8_t *) ggml_backend_buffer_get_base(staging_buf.get());
+                        staging_slots_per_thread = 2;
+                        async_upload_enabled     = true;
+                        async_upload_dev         = candidate_dev;
+                        staging_events           = std::move(events);
+                        staging_inflight.assign(n_slots, 0);
+                        staging_parity.assign(n_io_threads, 0);
+                    } else {
+                        for (ggml_backend_event_t ev : events) {
+                            ggml_backend_event_free(ev);
+                        }
+                        LLAMA_LOG_WARN("llama_moe_cache: CUDA event creation unavailable, falling back to synchronous uploads\n");
+                    }
+                } else {
+                    LLAMA_LOG_WARN("llama_moe_cache: double-buffered pinned staging unavailable, falling back to synchronous uploads\n");
+                }
+            }
+
+            if (base == nullptr) {
+                if (buft_staging != nullptr) {
+                    staging_buf.reset(ggml_backend_buft_alloc_buffer(buft_staging, staging_thread_size*n_io_threads));
+                    if (staging_buf) {
+                        base = (uint8_t *) ggml_backend_buffer_get_base(staging_buf.get());
+                    } else {
+                        LLAMA_LOG_WARN("llama_moe_cache: failed to allocate %s staging buffers, using plain memory\n", ggml_backend_buft_name(buft_staging));
+                    }
+                }
+                if (base == nullptr) {
+                    staging_mem.resize(staging_thread_size*n_io_threads);
+                    base = staging_mem.data();
+                }
+            }
+            const int n_total_slots = n_io_threads*staging_slots_per_thread;
+            for (int i = 0; i < n_total_slots; ++i) {
+                staging.push_back(base + (size_t) i*staging_thread_size);
+            }
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -1006,9 +1086,10 @@ struct llama_moe_cache::impl {
             if (d.host_bytes == 0) {
                 continue;
             }
-            LLAMA_LOG_INFO("llama_moe_cache: %10s LongHaul cache size = %8.2f MiB for %.2f MiB of experts on disk, %d I/O threads, %d tokens reserved per group%s\n",
+            LLAMA_LOG_INFO("llama_moe_cache: %10s LongHaul cache size = %8.2f MiB for %.2f MiB of experts on disk, %d I/O threads, %d tokens reserved per group%s%s\n",
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, io_pool ? io_pool->n_threads() : 0, d.n_ubatch_reserved,
-                d.server_files.empty() ? "" : ", read by the server");
+                d.server_files.empty() ? "" : ", read by the server",
+                (async_upload_enabled && (int) id == async_upload_dev) ? ", async CUDA prefill uploads" : "");
             if (split_expert) {
                 LLAMA_LOG_INFO("llama_moe_cache: %10s share %.1f%%, %d of %u experts per layer\n",
                     ggml_backend_buft_name(d.buft), 100.0*d.share, d.n_owned, model.hparams.n_expert);
@@ -1150,8 +1231,22 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
+    void drain_async_uploads() {
+        for (size_t s = 0; s < staging_inflight.size(); ++s) {
+            if (staging_inflight[s]) {
+                ggml_backend_event_synchronize(staging_events[s]);
+                staging_inflight[s] = 0;
+            }
+        }
+    }
+
     ~impl() {
         stop_prefetch();
+        drain_async_uploads();
+        for (ggml_backend_event_t ev : staging_events) {
+            ggml_backend_event_free(ev);
+        }
+        staging_events.clear();
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -1417,8 +1512,9 @@ struct llama_moe_cache::impl {
     }
 
     // reads a job into its bank, directly if the bank is host memory, else through the staging buffer of the thread
+    // with async_backend (one CUDA device, large prefill, no prefetch), each thread alternates two pinned slots, each with an event
     // returns the bytes taken from the prefetch
-    size_t read_into_bank(const read_job & job, bool direct, int thread) {
+    size_t read_into_bank(const read_job & job, bool direct, ggml_backend_t async_backend, int thread) {
         const uint8_t * src = nullptr;
         if (job.item >= 0) {
             std::atomic<uint8_t> & st = pf.state[job.item];
@@ -1441,12 +1537,25 @@ struct llama_moe_cache::impl {
             } else {
                 model.longhaul_read(job.w, dst, job.offs_src, job.size);
             }
+        } else if (async_backend != nullptr && src == nullptr) {
+            const int slot = thread*staging_slots_per_thread + staging_parity[thread];
+            staging_parity[thread] ^= 1;
+            if (staging_inflight[slot]) {
+                ggml_backend_event_synchronize(staging_events[slot]);
+                staging_inflight[slot] = 0;
+            }
+            model.longhaul_read(job.w, staging[slot], job.offs_src, job.size);
+            std::lock_guard<std::mutex> lock(set_mtx);
+            ggml_backend_tensor_set_async(async_backend, job.bank, staging[slot], job.offs_dst, job.size);
+            ggml_backend_event_record(staging_events[slot], async_backend);
+            staging_inflight[slot] = 1;
         } else {
+            uint8_t * buf = staging[thread*staging_slots_per_thread];
             if (src == nullptr) {
-                model.longhaul_read(job.w, staging[thread], job.offs_src, job.size);
+                model.longhaul_read(job.w, buf, job.offs_src, job.size);
             }
             std::lock_guard<std::mutex> lock(set_mtx);
-            ggml_backend_tensor_set(job.bank, src != nullptr ? src : staging[thread], job.offs_dst, job.size);
+            ggml_backend_tensor_set(job.bank, src != nullptr ? src : buf, job.offs_dst, job.size);
         }
         return src != nullptr ? job.size : 0;
     }
@@ -1660,10 +1769,24 @@ struct llama_moe_cache::impl {
             }
         }
         jobs.insert(jobs.end(), jobs_pf.begin(), jobs_pf.end());
+        const bool is_large_prefill = ids.size() > (size_t) 8*n_expert_used;
+        const bool use_async = async_upload_enabled && is_large_prefill && g.id == async_upload_dev && !d.gate_safe && jobs_pf.empty();
         std::atomic<size_t> bytes_pf = 0;
-        io_pool->run(jobs.size(), [&](size_t j, int thread) {
-            bytes_pf += read_into_bank(jobs[j], d.gate_safe, thread);
-        });
+        {
+            struct async_drain_guard {
+                impl * self;
+                bool   active;
+                ~async_drain_guard() {
+                    if (active) {
+                        self->drain_async_uploads();
+                    }
+                }
+            } drain { this, use_async };
+
+            io_pool->run(jobs.size(), [&](size_t j, int thread) {
+                bytes_pf += read_into_bank(jobs[j], d.gate_safe, use_async ? d.backend : nullptr, thread);
+            });
+        }
         pf.layer = -1;
 
         const int64_t t_read_us = ggml_time_us() - t_start_us;

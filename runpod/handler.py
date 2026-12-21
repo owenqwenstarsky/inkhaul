@@ -35,7 +35,8 @@ def normalize_input(inp: Any) -> tuple[str, str, Any]:
 
     if "openai_route" in inp or "openai_input" in inp:
         route = inp.get("openai_route") or CHAT_ROUTE
-        body = inp.get("openai_input")
+        # Runpod's OpenAI route sends openai_input {} for GET routes such as /v1/models
+        body = inp.get("openai_input") or None
         return route, "POST" if body is not None else "GET", body
 
     if "route" in inp:

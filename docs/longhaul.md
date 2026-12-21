@@ -474,7 +474,13 @@ llama_moe_cache: RPC0: share target 60.0%, measured ...%, ... of 128 experts per
 
 `measured` is the share of the selected experts that the device computed over the whole run, so it includes the time before the moves. The experts per layer are the ones it owns at exit, on average over the layers. `moved in` and `out` count the experts the rebalance moved to and from the device. Many moves on a long run mean that the routing changes a lot; each move costs a read on the new device.
 
-`LLAMA_MOE_CACHE_TRACE=<file>` writes the selected experts of each lookup to a file, to replay the routing offline with other cache sizes.
+`LLAMA_MOE_CACHE_TRACE=<file>` writes the selected experts of each lookup to a file, to replay the routing offline with `scripts/longhaul_trace_replay.py` (which mirrors the C++ per-group slot allocator and coalesced transfer job sizing).
+
+Additional opt-in / diagnostic environment variables for RAM-backed and CUDA hosts:
+
+- `LLAMA_LONGHAUL_KEEP_CACHE=1`: skip `POSIX_FADV_RANDOM` and per-read `POSIX_FADV_DONTNEED`, keeping the OS page cache warm (and avoiding per-read `fadvise` syscalls on `tmpfs`).
+- `LLAMA_LONGHAUL_MMAP_READ=1`: copy directly from the existing file `mmap` into staging buffers instead of `pread` (bounds-checked with `pread` fallback; use only on stable backing files where `SIGBUS` truncation cannot occur).
+- `LLAMA_LONGHAUL_ASYNC_UPLOAD=0|1`: double-buffered pinned async CUDA H2D uploads for large prefill batches (`n_tokens > 8`) on verified single-device CUDA setups (default `0`; synchronous uploads everywhere else).
 
 ## Tests
 
