@@ -698,12 +698,16 @@ static void common_params_apply_system_config(common_params & params, llama_exam
 
 // the devices of the model as llama_model_load picks them when none are given: the RPC servers first, then the GPUs
 // (one per device id), then the integrated GPUs if there is no other GPU, see llama_prepare_model_devices
-static std::vector<ggml_backend_dev_t> common_default_devices() {
+// store: the LongHaul store, which is not a device of the model
+static std::vector<ggml_backend_dev_t> common_default_devices(ggml_backend_dev_t store) {
     std::vector<ggml_backend_dev_t> rpc;
     std::vector<ggml_backend_dev_t> gpus;
     std::vector<ggml_backend_dev_t> igpus;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == store) {
+            continue;
+        }
         switch (ggml_backend_dev_type(dev)) {
             case GGML_BACKEND_DEVICE_TYPE_GPU: {
                 if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "RPC") == 0) {
@@ -863,6 +867,47 @@ static std::vector<float> common_parse_expert_share(const std::vector<ggml_backe
 
 static void common_params_start_tp_host(common_params & params);
 
+// -lhs: resolve the LongHaul store against the local GPUs, before the other device options, which leave it out of the devices of the model
+static void common_params_resolve_longhaul_store(common_params & params) {
+    if (params.longhaul_store.empty()) {
+        return;
+    }
+    if (!params.expert_share.empty() || params.split_mode == LLAMA_SPLIT_MODE_EXPERT) {
+        throw std::invalid_argument("--longhaul-store cannot be combined with --expert-share");
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::invalid_argument("--longhaul-store does not apply to --split-mode tensor, which keeps all experts in memory");
+    }
+    std::vector<ggml_backend_dev_t> gpus;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) && !common_dev_is_rpc(dev)) {
+            gpus.push_back(dev);
+        }
+    }
+    if (gpus.empty()) {
+        throw std::invalid_argument("--longhaul-store needs a local GPU, there is none");
+    }
+    size_t i = 0;
+    try {
+        i = common_find_device(gpus, params.longhaul_store);
+    } catch (const std::invalid_argument & e) {
+        throw std::invalid_argument(std::string("--longhaul-store: ") + e.what());
+    }
+    ggml_backend_dev_t store = gpus[i];
+    if (std::find(params.devices.begin(), params.devices.end(), store) != params.devices.end()) {
+        throw std::invalid_argument(string_format("--longhaul-store: %s is also in --device, the store holds no layers", ggml_backend_dev_name(store)));
+    }
+    const bool has_gpu = params.devices.empty() ? !common_default_devices(store).empty() :
+        std::any_of(params.devices.begin(), params.devices.end(), [](ggml_backend_dev_t d) { return d != nullptr; });
+    if (!has_gpu) {
+        throw std::invalid_argument(string_format("--longhaul-store: no GPU besides %s for the layers", ggml_backend_dev_name(store)));
+    }
+    params.longhaul_store_dev = store;
+    LOG_INF("--longhaul-store: a copy of all experts on disk on %s, which holds no layers\n", ggml_backend_dev_name(store));
+}
+
 // --kv-remote: resolve the device against the devices of the model, which needs the RPC servers of --rpc
 static void common_params_resolve_kv_remote(common_params & params) {
     if (params.kv_remote.empty()) {
@@ -886,7 +931,7 @@ static void common_params_resolve_kv_remote(common_params & params) {
         }
     }
     if (params.devices.empty()) {
-        devs = common_default_devices();
+        devs = common_default_devices(params.longhaul_store_dev);
     }
     const size_t i = common_find_device(devs, params.kv_remote);
     if (!common_dev_is_rpc(devs[i])) {
@@ -937,7 +982,7 @@ static void common_params_resolve_expert_split(common_params & params) {
         }
     }
     if (params.devices.empty()) {
-        devs = common_default_devices();
+        devs = common_default_devices(params.longhaul_store_dev);
     }
     if (devs.empty()) {
         throw std::invalid_argument("the LongHaul expert split and cache sizes per device need a GPU");
@@ -1128,6 +1173,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     // after the mmproj default, so that a device list set here does not move the mmproj to an RPC server
+    common_params_resolve_longhaul_store(params);
     common_params_resolve_expert_split(params);
     common_params_resolve_kv_remote(params);
 
@@ -3090,6 +3136,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.longhaul_cache_devices = value;
         }
     ).set_env("LLAMA_ARG_LONGHAUL_CACHE_DEVICE"));
+    add_opt(common_arg(
+        {"-lhs", "--longhaul-store"}, "DEV",
+        "LongHaul: copy all experts on disk once into the memory of the GPU DEV (e.g. CUDA1), which then holds no layers;\n"
+        "the expert cache copies its misses from DEV instead of reading the disk. DEV must have room for all experts",
+        [](common_params & params, const std::string & value) {
+            params.longhaul_store = value;
+        }
+    ).set_env("LLAMA_ARG_LONGHAUL_STORE"));
     add_opt(common_arg(
         {"-es", "--expert-share"}, "SHARE",
         "LongHaul: split the experts of every MoE layer over the devices, which compute them at the same time\n"
