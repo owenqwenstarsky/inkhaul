@@ -220,6 +220,16 @@ static void test(void) {
         }
     }
 
+    // LLAMA_ARG_THREADS_BATCH env var
+    {
+        common_params tb_params;
+        setenv("LLAMA_ARG_THREADS_BATCH", "6", 1);
+        argv = {"binary_name", "-m", "model_file.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tb_params, LLAMA_EXAMPLE_COMMON));
+        assert(tb_params.cpuparams_batch.n_threads == 6);
+        unsetenv("LLAMA_ARG_THREADS_BATCH");
+    }
+
     {
         // KV cache types, the sliding-window types default to the full ones
         common_params kv_params;

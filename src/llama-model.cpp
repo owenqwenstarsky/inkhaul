@@ -755,6 +755,8 @@ struct llama_model::impl {
     llama_files longhaul_files;
     std::vector<std::string> longhaul_paths; // [longhaul_files], empty if not known
     std::unique_ptr<llama_moe_store> longhaul_store;
+    bool longhaul_keep_cache = false;
+    bool longhaul_mmap_read  = false;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1625,13 +1627,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
-    // the LongHaul expert cache reads the experts from the files, bypassing the OS file cache
+    // the LongHaul expert cache reads the experts from the files, bypassing the OS file cache by default
     if (!pimpl->longhaul.empty()) {
+        if (const char * env = getenv("LLAMA_LONGHAUL_KEEP_CACHE"); env != nullptr && *env != '\0') {
+            pimpl->longhaul_keep_cache = atoi(env) != 0;
+        }
+        if (const char * env = getenv("LLAMA_LONGHAUL_MMAP_READ"); env != nullptr && *env != '\0') {
+            pimpl->longhaul_mmap_read = atoi(env) != 0;
+        }
         for (auto & file : ml.files) {
             if (file->has_direct_io()) {
                 throw std::runtime_error("LongHaul does not support direct I/O, use the default load mode");
             }
-            file->set_no_cache();
+            if (!pimpl->longhaul_keep_cache) {
+                file->set_no_cache();
+            }
+        }
+        if (pimpl->longhaul_keep_cache) {
+            LLAMA_LOG_INFO("%s: LongHaul keeping OS page cache (LLAMA_LONGHAUL_KEEP_CACHE=1)\n", __func__);
+        }
+        if (pimpl->longhaul_mmap_read) {
+            LLAMA_LOG_INFO("%s: LongHaul using direct mmap reads when mapped (LLAMA_LONGHAUL_MMAP_READ=1; use only on stable backing files)\n", __func__);
         }
         pimpl->longhaul_files = std::move(ml.files);
         pimpl->longhaul_paths = std::move(ml.file_paths);
@@ -1741,6 +1757,22 @@ void llama_model::longhaul_read(const ggml_tensor * t, void * dst, size_t offs, 
     }
     if (offs > ggml_nbytes(t) || size > ggml_nbytes(t) - offs) {
         throw std::runtime_error(format("LongHaul read of %zu bytes at %zu is out of the bounds of %s", size, offs, t->name));
+    }
+    if (pimpl->longhaul_mmap_read && t->data != nullptr && it->second.file < pimpl->mappings.size()) {
+        const auto & mapping = pimpl->mappings[it->second.file];
+        if (mapping != nullptr) {
+            const uint8_t * base     = (const uint8_t *) mapping->addr();
+            const size_t    map_size = mapping->size();
+            const size_t    t_offs   = it->second.offs;
+            if (base != nullptr &&
+                    t_offs <= map_size &&
+                    offs <= map_size - t_offs &&
+                    size <= map_size - t_offs - offs &&
+                    (const uint8_t *) t->data == base + t_offs) {
+                memcpy(dst, (const uint8_t *) t->data + offs, size);
+                return;
+            }
+        }
     }
     pimpl->longhaul_files[it->second.file]->read_raw_at(dst, size, it->second.offs + offs);
 }

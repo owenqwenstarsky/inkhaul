@@ -118,6 +118,7 @@ class InputTest(unittest.TestCase):
         n = handler.normalize_input
         self.assertEqual(n({"openai_route": "/v1/chat/completions", "openai_input": {"a": 1}}), ("/v1/chat/completions", "POST", {"a": 1}))
         self.assertEqual(n({"openai_route": "/v1/models"}), ("/v1/models", "GET", None))
+        self.assertEqual(n({"openai_route": "/v1/models", "openai_input": {}}), ("/v1/models", "GET", None))
         self.assertEqual(n({"route": "/completion", "body": {"prompt": "x"}}), ("/completion", "POST", {"prompt": "x"}))
         self.assertEqual(n({"route": "/props"}), ("/props", "GET", None))
         self.assertEqual(n({"route": "/slots", "method": "get"}), ("/slots", "GET", None))
@@ -153,6 +154,19 @@ class CommandTest(unittest.TestCase):
     def test_safe_env(self):
         e = diag.safe_env({"HF_TOKEN": "x", "LLAMA_ARG_CTX_SIZE": "1", "PATH": "/bin", "RUNPOD_AI_API_KEY": "y"})
         self.assertEqual(e, {"HF_TOKEN": "<hidden>", "LLAMA_ARG_CTX_SIZE": "1", "RUNPOD_AI_API_KEY": "<hidden>"})
+
+    def test_diag_meminfo_and_keep_cache(self):
+        m = diag.meminfo()
+        self.assertIn("MemTotal", m)
+        self.assertIn("cpus", m)
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "blob.bin"
+            p.write_bytes(b"a" * (2 * 1024 * 1024))
+            r_drop = diag.read_test(p, 1, 1024 * 1024, 0.2, 2 * 1024 * 1024, True, keep_cache=False)
+            r_keep = diag.read_test(p, 1, 1024 * 1024, 0.2, 2 * 1024 * 1024, True, keep_cache=True)
+            self.assertFalse(r_drop["keep_cache"])
+            self.assertTrue(r_keep["keep_cache"])
+            self.assertGreater(r_keep["mib_s"], 0)
 
 
 def free_port() -> int:
@@ -255,7 +269,7 @@ class WorkerTest(unittest.TestCase):
         while time.time() < deadline and (w.server.proc.pid == pid or not w.server.ready.is_set()):
             time.sleep(0.2)
         self.assertNotEqual(w.server.proc.pid, pid)
-        (models,) = self.run_jobs(w, {"openai_route": "/v1/models"})
+        (models,) = self.run_jobs(w, {"openai_route": "/v1/models", "openai_input": {}})
         self.assertEqual(models[0]["data"][0]["id"], "fake")
         self.assertEqual(w.server.restarts, 1)
 

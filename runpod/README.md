@@ -109,11 +109,13 @@ curl -s https://api.runpod.ai/v2/$ENDPOINT_ID/runsync -H "Authorization: Bearer 
     -H 'Content-Type: application/json' -d '{"input": {"inkhaul_diag": "all"}}' | jq
 ```
 
-- `config`: resolved model files, the filesystem of the model mount and of the container disk, RAM and CPUs, the env (secrets hidden), server state.
+- `config`: resolved model files, the filesystem of the model mount and of the container disk, RAM and cgroup v2 memory counters, CPUs, the env (secrets hidden), server state.
 - `gpu`: `nvidia-smi` and the pinned host-to-GPU copy speed.
-- `io`: read speed of the model file with LongHaul's read pattern (8 MiB `pread`, page cache dropped, 1 / 4 / 8 threads, plus one sequential run), and of the container disk. Options in `inkhaul_diag_opts`: `threads`, `block_mib`, `seconds`, `max_gib`, `container_disk`, `scratch_gib`.
+- `io`: read speed of the model file with LongHaul's read pattern (8 MiB `pread`, page cache dropped, 1 / 4 / 8 threads, plus one sequential run), and of the container disk. Options in `inkhaul_diag_opts`: `threads`, `block_mib`, `seconds`, `max_gib`, `container_disk`, `scratch_gib`, `keep_cache` (skip `POSIX_FADV_RANDOM`/`DONTNEED` to match `LLAMA_LONGHAUL_KEEP_CACHE=1`).
 
 The `io` numbers decide the settings: generated tokens per second are at most `random read MiB/s / MiB missed per token`. If the container disk reads much faster than the cache mount, set `INKHAUL_LOCAL_COPY=1`.
+
+For prefill tuning on RTX 5090 / 32 GB cards, measure isolated single-request runs (`LLAMA_ARG_N_PARALLEL=1`, `INKHAUL_CONCURRENCY=1`) with `scripts/runpod_prefill_bench.py`, sweep `LLAMA_ARG_BATCH`/`LLAMA_ARG_UBATCH` (`512`, `1024`, `2048`) and `LLAMA_ARG_THREADS_BATCH`, and test opt-in RAM/CUDA controls (`LLAMA_LONGHAUL_KEEP_CACHE=1`, `LLAMA_LONGHAUL_ASYNC_UPLOAD=1|0`, `LLAMA_LONGHAUL_MMAP_READ=1` on stable RAM-backed files only).
 
 ## 7. Tests
 

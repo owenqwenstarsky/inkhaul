@@ -1,5 +1,5 @@
 [environment]
-extra-paths = ["./gguf-py", "./tools/server/tests"]
+extra-paths = ["./gguf-py", "./tools/server/tests", "./scripts"]
 python-version = "3.10"
 
 [rules]

@@ -4,8 +4,12 @@
 Measures:
   1. Empirical distinct experts per token for batch sizes B = 1, 2, 4, 8, 16 vs
      independent uniform routing (for speculative n_max and batch economics).
-  2. Offline cache hit-rate comparison between standard ClassLRU and
-     ephemeral-prefill-tier ClassLRU across configurable cache sizes.
+  2. Calibrated offline cache simulation matching llama-moe-cache.cpp group
+     allocation, coalesced transfer job modeling (source/dest adjacency and
+     per-tensor staging limits), and policy comparison:
+       - standard ClassLRU
+       - ephemeral prefill tier ClassLRU
+       - whole-layer retention (scan-resistant prefill tier)
 """
 
 from __future__ import annotations
@@ -15,7 +19,9 @@ import math
 import struct
 import sys
 from dataclasses import dataclass
-from typing import BinaryIO, Dict, List, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, List, Sequence, Tuple
+
+STAGING_MIN_BYTES = 8 * 1024 * 1024
 
 
 @dataclass
@@ -53,7 +59,19 @@ class TraceRecord:
         return len(self.ids) // self.n_used if self.n_used > 0 else 0
 
 
-def read_exact(f: BinaryIO, fmt: str) -> Tuple[object, ...]:
+@dataclass
+class SimStats:
+    dec_hits: int = 0
+    dec_misses: int = 0
+    dec_bytes: int = 0
+    dec_jobs: int = 0
+    pre_hits: int = 0
+    pre_misses: int = 0
+    pre_bytes: int = 0
+    pre_jobs: int = 0
+
+
+def read_exact(f: BinaryIO, fmt: str) -> Tuple[Any, ...]:
     size = struct.calcsize(fmt)
     data = f.read(size)
     if len(data) != size:
@@ -67,35 +85,33 @@ def read_trace(path: str) -> Tuple[TraceHeader, List[TraceRecord]]:
         if magic != b"MCT1":
             raise ValueError(f"unsupported trace magic {magic!r}, expected b'MCT1'")
 
-        n_layer, n_expert_used, n_groups = struct.unpack("<III", f.read(12))
+        n_layer, n_expert_used, n_groups = read_exact(f, "<III")
         groups: List[TraceGroup] = []
         for _ in range(n_groups):
-            dev_id, n_expert, n_glayers = struct.unpack("<III", f.read(12))
-            layers = list(struct.unpack(f"<{n_glayers}I", f.read(4 * n_glayers)))
-            split, split_sum, g_host_bytes, d_host_bytes, alignment, n_ref = struct.unpack(
-                "<ddQQQI", f.read(44)
+            dev_id, n_expert, n_layers_g = read_exact(f, "<III")
+            layers = list(read_exact(f, f"<{n_layers_g}I"))
+            split, split_sum, host_bytes, dev_host_bytes, alignment, n_tensors = read_exact(
+                f, "<ddQQQI"
             )
-            expert_sizes = list(struct.unpack(f"<{n_ref}Q", f.read(8 * n_ref)))
+            expert_sizes = list(read_exact(f, f"<{n_tensors}Q"))
             groups.append(
                 TraceGroup(
                     dev_id=dev_id,
                     n_expert=n_expert,
-                    layers=layers,
+                    layers=[int(x) for x in layers],
                     split=split,
                     split_sum=split_sum,
-                    host_bytes=g_host_bytes,
-                    dev_host_bytes=d_host_bytes,
+                    host_bytes=host_bytes,
+                    dev_host_bytes=dev_host_bytes,
                     alignment=alignment,
-                    expert_sizes=expert_sizes,
+                    expert_sizes=[int(x) for x in expert_sizes],
                 )
             )
 
         records: List[TraceRecord] = []
         while True:
             hdr = f.read(12)
-            if not hdr:
-                break
-            if len(hdr) != 12:
+            if not hdr or len(hdr) != 12:
                 break
             il, n_used, n_ids = struct.unpack("<iii", hdr)
             raw_ids = f.read(4 * n_ids)
@@ -107,18 +123,110 @@ def read_trace(path: str) -> Tuple[TraceHeader, List[TraceRecord]]:
     return TraceHeader(n_layer=n_layer, n_expert_used=n_expert_used, groups=groups), records
 
 
+def _ggml_pad(x: int, n: int) -> int:
+    if n <= 1:
+        return x
+    return ((x + n - 1) // n) * n
+
+
+def alloc_size(g: TraceGroup, n_slots: int) -> int:
+    """Exact mirror of alloc_size() in src/llama-moe-cache.cpp (includes +1 extra slot and alignment)."""
+    alignment = max(1, g.alignment)
+    return sum(_ggml_pad(es * (n_slots + 1), alignment) for es in g.expert_sizes)
+
+
+def compute_group_slots(hdr: TraceHeader, budget_bytes: int) -> List[int]:
+    """Exact mirror of the C++ per-device / per-group slot allocator in src/llama-moe-cache.cpp."""
+    n_expert_used = hdr.n_expert_used
+    by_dev: Dict[int, List[int]] = {}
+    for ig, g in enumerate(hdr.groups):
+        by_dev.setdefault(g.dev_id, []).append(ig)
+
+    group_slots = [1] * len(hdr.groups)
+    for dev_id, igs in by_dev.items():
+        first = hdr.groups[igs[0]]
+        dev_share = (first.split / first.split_sum) if first.split_sum > 0.0 else (1.0 / len(by_dev))
+        dev_size = int(budget_bytes * dev_share)
+        n_owned = first.n_expert
+        dev_host_bytes = first.dev_host_bytes or sum(hdr.groups[ig].host_bytes for ig in igs) or 1
+
+        def reserved_slots(n_ubatch: int) -> int:
+            return min(n_ubatch * n_expert_used, n_owned)
+
+        def reserve(n_ubatch: int) -> int:
+            rs = reserved_slots(n_ubatch)
+            return sum(alloc_size(hdr.groups[ig], rs) for ig in igs)
+
+        n_max = max(1, (n_owned + n_expert_used - 1) // max(1, n_expert_used))
+        n_ubatch_reserved = 1
+        while n_ubatch_reserved < n_max and reserve(n_ubatch_reserved + 1) <= dev_size // 2:
+            n_ubatch_reserved += 1
+
+        rest = dev_size - min(dev_size, reserve(n_ubatch_reserved))
+        for ig in igs:
+            g = hdr.groups[ig]
+            max_slots = len(g.layers) * g.n_expert
+            n_slots = reserved_slots(n_ubatch_reserved)
+            g_budget = alloc_size(g, n_slots) + int(rest * g.host_bytes / dev_host_bytes)
+            while n_slots < max_slots and alloc_size(g, n_slots + 1) <= g_budget:
+                n_slots += 1
+            group_slots[ig] = max(1, n_slots)
+    return group_slots
+
+
+def compute_staging_bytes(hdr: TraceHeader) -> int:
+    max_expert_size = 0
+    for g in hdr.groups:
+        for es in g.expert_sizes:
+            if es > max_expert_size:
+                max_expert_size = es
+    return _ggml_pad(max(STAGING_MIN_BYTES, max_expert_size), 64)
+
+
+def count_coalesced_jobs(fills: Sequence[Tuple[int, int]], expert_sizes: Sequence[int], staging_bytes: int) -> int:
+    """Count transfer jobs matching src/llama-moe-cache.cpp coalescing rules.
+
+    `fills` is a sequence of (expert, slot) sorted by expert (as produced by plan()).
+    """
+    if not fills:
+        return 0
+    total_jobs = 0
+    n_fills = len(fills)
+    for es in expert_sizes:
+        max_run = max(1, staging_bytes // max(1, es))
+        i = 0
+        while i < n_fills:
+            n = 1
+            e0, s0 = fills[i]
+            while i + n < n_fills and n < max_run and fills[i + n][0] == e0 + n and fills[i + n][1] == s0 + n:
+                n += 1
+            total_jobs += 1
+            i += n
+    return total_jobs
+
+
 class ClassLRUSim:
-    """Python mirror of llama_moe_cache_lru with optional ephemeral prefill tier."""
+    """Python mirror of llama_moe_cache_lru with optional ephemeral or whole-layer prefill policy."""
 
     N_CLASS = 8
     EPHEMERAL_LIST = 8
     HALF_LIFE = 128.0
     PREFILL_THOLD = 8
 
-    def __init__(self, n_layer: int, n_expert: int, n_slots: int, ephemeral_prefill: bool) -> None:
+    def __init__(
+        self,
+        n_layer: int,
+        n_expert: int,
+        n_slots: int,
+        policy: str = "ephemeral",
+        group_layers: Sequence[int] | None = None,
+    ) -> None:
+        if policy not in ("standard", "ephemeral", "whole_layer"):
+            raise ValueError(f"unknown policy: {policy}")
         self.n_expert = n_expert
         self.n_slots = n_slots
-        self.ephemeral_prefill = ephemeral_prefill
+        self.policy = policy
+        self.ephemeral_prefill = policy in ("ephemeral", "whole_layer")
         self.slot_of: Dict[Tuple[int, int], int] = {}
         self.key_of: List[Tuple[int, int] | None] = [None] * n_slots
         self.list_of: List[int] = [0] * n_slots
@@ -128,6 +236,17 @@ class ClassLRUSim:
         self.last_use: Dict[Tuple[int, int], int] = {}
         self.clock: List[int] = [0] * n_layer
 
+        # Whole-layer retention: pin as many complete layers as fit while leaving at least
+        # one full-layer streaming window for unpinned layers so prefill never evicts pinned layers.
+        self.pinned_layers: set[int] = set()
+        if policy == "whole_layer" and group_layers and n_expert > 0:
+            full_layers_fit = n_slots // n_expert
+            if full_layers_fit >= len(group_layers):
+                self.pinned_layers = set(group_layers)
+            elif full_layers_fit >= 2:
+                # Keep (full_layers_fit - 1) complete layers pinned; 1 layer acts as the streaming window.
+                self.pinned_layers = set(list(group_layers)[: full_layers_fit - 1])
+
     def _move(self, slot: int, dst: int) -> None:
         src = self.list_of[slot]
         self.order[src].remove(slot)
@@ -135,50 +254,74 @@ class ClassLRUSim:
         self.list_of[slot] = dst
 
     def _class_of(self, key: Tuple[int, int]) -> int:
-        return min(self.N_CLASS - 1, int(math.log2(self.crf[key])))
+        return min(self.N_CLASS - 1, max(0, int(math.floor(math.log2(max(1.0, self.crf.get(key, 1.0)))))))
 
     def _use(self, il: int, key: Tuple[int, int]) -> None:
-        prev_crf = self.crf.get(key, 0.0)
-        prev_t = self.last_use.get(key, -1)
-        decayed = prev_crf * math.pow(2.0, -(self.clock[il] - prev_t) / self.HALF_LIFE) if prev_t >= 0 else 0.0
-        self.crf[key] = decayed + 1.0
-        self.last_use[key] = self.clock[il]
+        now = self.clock[il]
+        prev = self.last_use.get(key)
+        if prev is None:
+            self.crf[key] = 1.0
+        else:
+            dt = max(0, now - prev)
+            self.crf[key] = self.crf[key] * math.pow(0.5, dt / self.HALF_LIFE) + 1.0
+        self.last_use[key] = now
 
-    def _victim(self, il: int, selected: set[int]) -> int:
-        if self.order[0] and self.key_of[self.order[0][0]] is None:
-            return self.order[0][0]
+    def _candidate(self, list_idx: int, il: int, selected: set[int], reverse: bool = False) -> int:
+        seq = reversed(self.order[list_idx]) if reverse else self.order[list_idx]
+        for s in seq:
+            k = self.key_of[s]
+            if k is None:
+                return s
+            if k[0] == il and k[1] in selected:
+                continue
+            if self.policy == "whole_layer" and k[0] in self.pinned_layers and il not in self.pinned_layers:
+                continue
+            return s
+        return -1
+
+    def _victim(self, il: int, selected: set[int], is_prefill: bool) -> int:
+        # 1. Free slots first
+        for s in self.order[0]:
+            if self.key_of[s] is None:
+                return s
+
+        # 2. Ephemeral prefill slots first (MRU for unpinned whole-layer streaming to avoid scan thrashing)
         if self.ephemeral_prefill:
-            for s in self.order[self.EPHEMERAL_LIST]:
-                k = self.key_of[s]
-                if k is None or k[0] != il or k[1] not in selected:
-                    return s
+            use_mru = self.policy == "whole_layer" and is_prefill and il not in self.pinned_layers
+            eph = self._candidate(self.EPHEMERAL_LIST, il, selected, reverse=use_mru)
+            if eph >= 0:
+                return eph
+
+        # 3. ClassLRU score across decode classes
         best_slot = -1
         best_score = -1.0
         for c in range(self.N_CLASS):
-            cand = -1
-            for s in self.order[c]:
-                k = self.key_of[s]
-                if k is None or k[0] != il or k[1] not in selected:
-                    cand = s
-                    break
+            cand = self._candidate(c, il, selected)
             if cand < 0:
                 continue
             k = self.key_of[cand]
-            if k is None:
-                return cand
-            age = self.clock[k[0]] - self.last_use[k]
+            assert k is not None
+            age = max(1, self.clock[k[0]] - self.last_use.get(k, 0))
             score = math.ldexp(float(age), -c)
             if score > best_score:
                 best_score = score
                 best_slot = cand
-        assert best_slot >= 0
-        return best_slot
+        if best_slot >= 0:
+            return best_slot
 
-    def step(self, il: int, ids: Sequence[int], n_tokens: int) -> Tuple[int, int]:
+        # Fallback if all non-selected slots were protected pinned layers (e.g. decode pressure)
+        for c in (self.EPHEMERAL_LIST, *range(self.N_CLASS)):
+            for s in self.order[c]:
+                k = self.key_of[s]
+                if k is None or not (k[0] == il and k[1] in selected):
+                    return s
+        raise RuntimeError("no victim slot available")
+
+    def step(self, il: int, ids: Sequence[int], n_tokens: int) -> Tuple[int, List[Tuple[int, int]]]:
         uniq = list(dict.fromkeys(ids))
         selected = set(uniq)
         if len(uniq) > self.n_slots:
-            return 0, len(uniq)
+            return 0, [(e, idx) for idx, e in enumerate(sorted(uniq))]
 
         is_prefill = self.ephemeral_prefill and n_tokens > self.PREFILL_THOLD
         hits = 0
@@ -205,8 +348,9 @@ class ClassLRUSim:
                     misses.append(e)
 
         misses.sort()
+        fills: List[Tuple[int, int]] = []
         for e in misses:
-            s = self._victim(il, selected)
+            s = self._victim(il, selected, is_prefill)
             old_key = self.key_of[s]
             if old_key is not None:
                 del self.slot_of[old_key]
@@ -214,10 +358,50 @@ class ClassLRUSim:
             self.key_of[s] = key
             self.slot_of[key] = s
             self._move(s, self.EPHEMERAL_LIST if is_prefill else self._class_of(key))
+            fills.append((e, s))
 
         if not is_prefill:
             self.clock[il] += n_tokens
-        return hits, len(misses)
+        return hits, fills
+
+
+def simulate_policy(
+    hdr: TraceHeader,
+    records: Sequence[TraceRecord],
+    group_slots: Sequence[int],
+    policy: str,
+    staging_bytes: int,
+) -> SimStats:
+    layer_to_group: Dict[int, int] = {}
+    for ig, g in enumerate(hdr.groups):
+        for il in g.layers:
+            layer_to_group[il] = ig
+
+    sims = [
+        ClassLRUSim(hdr.n_layer, g.n_expert, group_slots[ig], policy=policy, group_layers=g.layers)
+        for ig, g in enumerate(hdr.groups)
+    ]
+    st = SimStats()
+    for rec in records:
+        ig = layer_to_group.get(rec.layer)
+        if ig is None:
+            continue
+        g = hdr.groups[ig]
+        h, fills = sims[ig].step(rec.layer, rec.ids, rec.n_tokens)
+        m = len(fills)
+        nbytes = m * g.expert_total_bytes
+        njobs = count_coalesced_jobs(fills, g.expert_sizes, staging_bytes)
+        if rec.n_tokens <= ClassLRUSim.PREFILL_THOLD:
+            st.dec_hits += h
+            st.dec_misses += m
+            st.dec_bytes += nbytes
+            st.dec_jobs += njobs
+        else:
+            st.pre_hits += h
+            st.pre_misses += m
+            st.pre_bytes += nbytes
+            st.pre_jobs += njobs
+    return st
 
 
 def report_batch_curve(hdr: TraceHeader, records: List[TraceRecord], batch_sizes: List[int]) -> None:
@@ -250,47 +434,34 @@ def report_batch_curve(hdr: TraceHeader, records: List[TraceRecord], batch_sizes
         print(f"{b:4d}  {emp_layer:16.2f}  {emp_tok:14.2f}  {unif_tok:12.2f}  {gain:9.2f}x")  # noqa: NP100
 
 
-def report_cache_sim(hdr: TraceHeader, records: List[TraceRecord], budget_mib: int) -> None:
-    budget_bytes = budget_mib * 1024 * 1024
-    layer_to_group: Dict[int, int] = {}
-    for ig, g in enumerate(hdr.groups):
-        for il in g.layers:
-            layer_to_group[il] = ig
+def report_cache_sim(
+    hdr: TraceHeader,
+    records: List[TraceRecord],
+    budget_mib: int,
+    explicit_slots: Sequence[int] | None = None,
+) -> None:
+    group_slots = list(explicit_slots) if explicit_slots is not None else compute_group_slots(hdr, budget_mib * 1024 * 1024)
+    if len(group_slots) != len(hdr.groups):
+        raise ValueError(f"--group-slots expects {len(hdr.groups)} values, got {len(group_slots)}")
+    staging_bytes = compute_staging_bytes(hdr)
+    slots_desc = ",".join(str(s) for s in group_slots)
+    print(f"  Budget={budget_mib} MiB | group_slots=[{slots_desc}] | staging={staging_bytes / (1024 * 1024):.1f} MiB")  # noqa: NP100
 
-    total_host = sum(g.host_bytes for g in hdr.groups) or 1
-    group_slots: List[int] = []
-    for g in hdr.groups:
-        g_budget = int(budget_bytes * (g.host_bytes / total_host))
-        slots = max(1, g_budget // max(1, g.expert_total_bytes))
-        group_slots.append(min(slots, len(g.layers) * g.n_expert))
-
-    for label, ephemeral in [("standard ClassLRU", False), ("ephemeral prefill", True)]:
-        sims = [
-            ClassLRUSim(hdr.n_layer, g.n_expert, group_slots[ig], ephemeral)
-            for ig, g in enumerate(hdr.groups)
-        ]
-        dec_hits = dec_misses = pre_hits = pre_misses = 0
-        dec_bytes = pre_bytes = 0
-        for rec in records:
-            ig = layer_to_group.get(rec.layer)
-            if ig is None:
-                continue
-            h, m = sims[ig].step(rec.layer, rec.ids, rec.n_tokens)
-            ebytes = hdr.groups[ig].expert_total_bytes
-            if rec.n_tokens <= ClassLRUSim.PREFILL_THOLD:
-                dec_hits += h
-                dec_misses += m
-                dec_bytes += m * ebytes
-            else:
-                pre_hits += h
-                pre_misses += m
-                pre_bytes += m * ebytes
-        dec_rate = 100.0 * dec_hits / max(1, dec_hits + dec_misses)
-        pre_rate = 100.0 * pre_hits / max(1, pre_hits + pre_misses)
+    for label, policy in [
+        ("standard ClassLRU", "standard"),
+        ("ephemeral prefill", "ephemeral"),
+        ("whole-layer retain", "whole_layer"),
+    ]:
+        st = simulate_policy(hdr, records, group_slots, policy=policy, staging_bytes=staging_bytes)
+        dec_rate = 100.0 * st.dec_hits / max(1, st.dec_hits + st.dec_misses)
+        pre_rate = 100.0 * st.pre_hits / max(1, st.pre_hits + st.pre_misses)
+        pre_mib = st.pre_bytes / (1024 * 1024)
+        dec_mib = st.dec_bytes / (1024 * 1024)
+        pre_avg_mib = pre_mib / max(1, st.pre_jobs)
         print(  # noqa: NP100
-            f"  [{budget_mib:5d} MiB | {label:17s}] "
-            f"decode hit={dec_rate:6.2f}% ({dec_bytes / (1024 * 1024):8.1f} MiB) | "
-            f"prefill hit={pre_rate:6.2f}% ({pre_bytes / (1024 * 1024):8.1f} MiB)"
+            f"    [{label:18s}] "
+            f"decode hit={dec_rate:6.2f}% ({dec_mib:8.1f} MiB, {st.dec_jobs:6d} jobs) | "
+            f"prefill hit={pre_rate:6.2f}% ({pre_mib:8.1f} MiB, {st.pre_jobs:6d} jobs, avg={pre_avg_mib:4.2f} MiB/job)"
         )
 
 
@@ -303,6 +474,13 @@ def main() -> int:
         nargs="+",
         default=[512, 1024, 2048],
         help="Cache budgets in MiB to simulate (default: 512 1024 2048)",
+    )
+    parser.add_argument(
+        "--group-slots",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional explicit per-group slot counts copied from llama_moe_cache startup logs (overrides --sizes-mib allocator)",
     )
     parser.add_argument(
         "--batches",
@@ -320,8 +498,11 @@ def main() -> int:
     )
     report_batch_curve(hdr, records, args.batches)
     print("\nCache policy comparison:")  # noqa: NP100
-    for mib in args.sizes_mib:
-        report_cache_sim(hdr, records, mib)
+    if args.group_slots is not None:
+        report_cache_sim(hdr, records, 0, explicit_slots=args.group_slots)
+    else:
+        for mib in args.sizes_mib:
+            report_cache_sim(hdr, records, mib)
     return 0
 
 

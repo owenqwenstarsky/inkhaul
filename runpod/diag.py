@@ -63,13 +63,44 @@ def mount_of(path: Path) -> dict | None:
     return best
 
 
+def _cgroup_mem() -> dict:
+    cg = Path("/sys/fs/cgroup")
+    out: dict = {}
+    cur = _read(str(cg / "memory.current"))
+    if cur is not None and cur.isdigit():
+        out["memory_current_gib"] = round(int(cur) / GiB, 2)
+    stat_text = _read(str(cg / "memory.stat"))
+    if stat_text:
+        want = ("anon", "file", "shmem", "active_file", "inactive_file", "kernel")
+        stat_out = {}
+        for line in stat_text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in want and parts[1].isdigit():
+                stat_out[parts[0] + "_gib"] = round(int(parts[1]) / GiB, 2)
+        if stat_out:
+            out["memory_stat"] = stat_out
+    events_text = _read(str(cg / "memory.events"))
+    if events_text:
+        ev_out = {}
+        for line in events_text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                ev_out[parts[0]] = int(parts[1])
+        if ev_out:
+            out["memory_events"] = ev_out
+    return out
+
+
 def meminfo() -> dict:
-    out = {}
+    out: dict = {}
     for line in (_read("/proc/meminfo") or "").splitlines():
         k, _, v = line.partition(":")
-        if k in ("MemTotal", "MemAvailable", "Cached"):
+        if k in ("MemTotal", "MemAvailable", "Cached", "Shmem"):
             out[k] = round(int(v.split()[0]) / (1024 * 1024), 1)
     out["cgroup_memory_max"] = _read("/sys/fs/cgroup/memory.max")
+    cg = _cgroup_mem()
+    if cg:
+        out["cgroup"] = cg
     out["cpus"] = os.cpu_count()
     try:
         out["cpus_usable"] = len(os.sched_getaffinity(0))
@@ -164,14 +195,17 @@ class _ReadState:
         self.lat: list[float] = []
 
 
-def read_test(path: Path, threads: int, block: int, seconds: float, max_bytes: int, sequential: bool) -> dict:
+def read_test(path: Path, threads: int, block: int, seconds: float, max_bytes: int, sequential: bool, keep_cache: bool = False) -> dict:
     # same read pattern as LongHaul misses: pread into a staging buffer, readahead off, drop each range after the read
+    # when keep_cache=True, matches LLAMA_LONGHAUL_KEEP_CACHE=1 (no fadvise drop or random hint)
     size = path.stat().st_size
     if size < block:
         return {"error": f"{path} smaller than one block"}
-    _drop(path)
+    if not keep_cache:
+        _drop(path)
     fd = os.open(path, os.O_RDONLY)
-    _fadvise(fd, 0, 0, getattr(os, "POSIX_FADV_RANDOM", 1))
+    if not keep_cache:
+        _fadvise(fd, 0, 0, getattr(os, "POSIX_FADV_RANDOM", 1))
     dontneed = getattr(os, "POSIX_FADV_DONTNEED", 4)
     lock = threading.Lock()
     st = _ReadState()
@@ -193,7 +227,8 @@ def read_test(path: Path, threads: int, block: int, seconds: float, max_bytes: i
             t = time.perf_counter()
             n = os.preadv(fd, [buf], off)
             dt = time.perf_counter() - t
-            _fadvise(fd, off, block, dontneed)
+            if not keep_cache:
+                _fadvise(fd, off, block, dontneed)
             with lock:
                 st.bytes += n
                 st.lat.append(dt)
@@ -210,6 +245,7 @@ def read_test(path: Path, threads: int, block: int, seconds: float, max_bytes: i
     lat = sorted(st.lat)
     res = {
         "pattern": "seq" if sequential else "random",
+        "keep_cache": keep_cache,
         "threads": threads,
         "block_mib": block / MiB,
         "gib": round(st.bytes / GiB, 2),
@@ -238,6 +274,7 @@ def io(files, opts: dict) -> dict:
     blocks = [int(b * MiB) for b in opts.get("block_mib", [8])]
     seconds = float(opts.get("seconds", 8))
     max_bytes = int(float(opts.get("max_gib", 6)) * GiB)
+    keep_cache = bool(opts.get("keep_cache", False))
 
     out: dict = {"tests": []}
     if files is not None:
@@ -245,10 +282,10 @@ def io(files, opts: dict) -> dict:
         target = max(files.shards, key=lambda p: p.stat().st_size)
         out["file"] = str(target)
         out["file_gib"] = round(target.stat().st_size / GiB, 2)
-        out["tests"].append(read_test(target, 4, 8 * MiB, seconds, max_bytes, True))
+        out["tests"].append(read_test(target, 4, 8 * MiB, seconds, max_bytes, True, keep_cache=keep_cache))
         for b in blocks:
             for t in threads:
-                out["tests"].append(read_test(target, t, b, seconds, max_bytes, False))
+                out["tests"].append(read_test(target, t, b, seconds, max_bytes, False, keep_cache=keep_cache))
 
     if opts.get("container_disk", True):
         scratch = Path(opts.get("scratch_dir", "/tmp")) / "inkhaul-io-test.bin"
@@ -256,7 +293,7 @@ def io(files, opts: dict) -> dict:
             size = int(float(opts.get("scratch_gib", 4)) * GiB)
             cd: dict = {"path": str(scratch), "write_mib_s": round(_write_scratch(scratch, size), 1), "tests": []}
             for t in (1, 4):
-                cd["tests"].append(read_test(scratch, t, 8 * MiB, seconds, max_bytes, False))
+                cd["tests"].append(read_test(scratch, t, 8 * MiB, seconds, max_bytes, False, keep_cache=keep_cache))
             out["container_disk"] = cd
         except OSError as e:
             out["container_disk"] = {"error": str(e)}
