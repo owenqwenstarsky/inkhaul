@@ -368,17 +368,15 @@ private:
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 
-// LongHaul store: a copy of all experts on disk in the memory of a GPU that holds no layers (llama_model_params::longhaul_store)
-// the expert caches fill their misses from it with device copies instead of disk reads
+// LongHaul RAM store: a copy of all experts on disk in host memory (llama_model_params::longhaul_ram)
+// the expert caches fill their misses from it with uploads instead of disk reads
 class llama_moe_store {
 public:
-    // reads all of tensors from the model files into a buffer of dev
-    // throws if dev cannot hold them or the data read back from dev does not match the files
+    // reads all of tensors from the model files into host memory, pinned if a device of the model has a host buffer type (CUDA)
+    // throws if the available RAM cannot hold them with some headroom
     // no_alloc: checks the size and sets dummy buffers, so the memory use can still be measured
-    llama_moe_store(const llama_model & model, ggml_backend_dev_t dev, const std::vector<ggml_tensor *> & tensors, bool no_alloc);
+    llama_moe_store(const llama_model & model, const std::vector<ggml_tensor *> & tensors, bool no_alloc);
     ~llama_moe_store();
-
-    ggml_backend_dev_t dev() const;
 
     // the copy of w in the store, nullptr if none
     ggml_tensor * get(const ggml_tensor * w) const;

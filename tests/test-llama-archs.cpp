@@ -797,7 +797,7 @@ static llama_model_ptr get_model(
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
         const std::vector<std::string> & splits = {}, const float * tensor_split = nullptr, const int32_t main_gpu = 0,
         const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT, const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO,
-        ggml_backend_dev_t longhaul_store = nullptr) {
+        const bool longhaul_ram = false) {
     GGML_ASSERT((gguf_ctx != nullptr) + (file != nullptr) + !splits.empty() == 1);
     llama_model_params model_params = llama_model_default_params();
     model_params.tp_attn = tp_attn;
@@ -816,7 +816,7 @@ static llama_model_ptr get_model(
     model_params.tensor_split = tensor_split != nullptr ? tensor_split_full.data() : nullptr;
     model_params.main_gpu = main_gpu;
     model_params.lazy_mode = lazy_mode;
-    model_params.longhaul_store = longhaul_store;
+    model_params.longhaul_ram = longhaul_ram;
 
     tensor_data_params tensor_params = { seed, stdev };
     std::vector<const char *> split_paths;
@@ -840,8 +840,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t longhaul_cache_size = 0,
         const std::vector<std::string> & splits = {}, const float * tensor_split = nullptr,
         const int32_t main_gpu = 0, const size_t * longhaul_cache_sizes = nullptr, const llama_tp_attn tp_attn = LLAMA_TP_ATTN_SPLIT,
-        const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO, ggml_backend_dev_t longhaul_store = nullptr) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, splits, tensor_split, main_gpu, tp_attn, lazy_mode, longhaul_store);
+        const llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO, const bool longhaul_ram = false) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, splits, tensor_split, main_gpu, tp_attn, lazy_mode, longhaul_ram);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1672,43 +1672,51 @@ static bool test_longhaul_expert_split(const std::string & label, const std::str
 
 static std::vector<float> get_logits_steps(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_prompt);
 
-// LongHaul with the store on gpu2: the layers on gpu, the misses copied from the copy of the experts on gpu2 instead of read from the file
-// the logits must match the reference; gpu2 as a device of the model, or as the only GPU, is an error
-static bool test_longhaul_store(const std::string & label, const std::string & path, const size_t seed, const float stdev,
+// LongHaul with the RAM store: all experts read once into host memory, the misses copied from there instead of read from the file
+// the logits must match the reference; with gpu2, the layers split over both GPUs share one store, and the expert split is an error
+// a headroom larger than the RAM fails the load
+static bool test_longhaul_ram(const std::string & label, const std::string & path, const size_t seed, const float stdev,
         ggml_backend_dev_t gpu, ggml_backend_dev_t gpu2, const size_t size_min, const size_t size_mid,
         const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
-    struct store_case {
-        const char * name;
-        size_t       size;
-        const char * verify; // LLAMA_LONGHAUL_STORE_VERIFY, nullptr = default
+    struct ram_case {
+        std::string                     name;
+        std::vector<ggml_backend_dev_t> devs;
+        size_t                          size;
+        const float *                   ts; // tensor split, nullptr = by free memory
     };
-    const store_case cases[] = {
-        { "smallest cache",            size_min,         nullptr },
-        { "mid cache, no read back",   size_mid,         "0"     },
-        { "512 MiB",                   512ull*1024*1024, nullptr },
+    // 1/3 puts layers on both GPUs for the archs with few layers, see test_longhaul_two_gpus
+    static const float ts_13[2] = { 1.0f, 3.0f };
+    std::vector<ram_case> cases = {
+        { "smallest cache", { gpu }, size_min,         nullptr },
+        { "mid cache",      { gpu }, size_mid,         nullptr },
+        { "512 MiB",        { gpu }, 512ull*1024*1024, nullptr },
     };
+    if (gpu2 != nullptr) {
+        cases.push_back({ "layer split 1/3 over two GPUs, mid cache", { gpu, gpu2 }, 4*size_mid, ts_13 });
+    }
     bool all_ok = true;
-    for (const store_case & sc : cases) {
+    for (const ram_case & rc : cases) {
         std::string log;
         ggml_log_callback log_cb;
         void * log_ud;
         llama_log_get(&log_cb, &log_ud);
         llama_log_set([](ggml_log_level, const char * text, void * ud) { ((std::string *) ud)->append(text); }, &log);
-        set_env("LLAMA_LONGHAUL_STORE_VERIFY", sc.verify);
 
         FILE * file = fopen(path.c_str(), "rb");
         GGML_ASSERT(file != nullptr);
         bool ok = true;
         std::string detail;
+        size_t n_dev_used = 0;
         try {
-            auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, { gpu }, LLAMA_SPLIT_MODE_LAYER, nullptr, sc.size, {}, nullptr, 0, nullptr,
-                LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_AUTO, gpu2);
+            auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, rc.devs, LLAMA_SPLIT_MODE_LAYER, nullptr, rc.size, {}, rc.ts, 0, nullptr,
+                LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_AUTO, true);
             llama_model * model = model_and_ctx.first.get();
-            for (int32_t il = 0; il < llama_model_n_layer(model); il++) {
-                if (llama_model_dev_layer(model, il) != gpu) {
-                    ok = false;
-                    detail = "layer " + std::to_string(il) + " is not on the first GPU, ";
-                    break;
+            for (ggml_backend_dev_t dev : rc.devs) {
+                for (int32_t il = 0; il < llama_model_n_layer(model); il++) {
+                    if (llama_model_dev_layer(model, il) == dev) {
+                        n_dev_used++;
+                        break;
+                    }
                 }
             }
             const std::vector<float> logits       = get_logits(model, model_and_ctx.second.get(), tokens);
@@ -1724,48 +1732,74 @@ static bool test_longhaul_store(const std::string & label, const std::string & p
         }
         fclose(file);
         llama_log_set(log_cb, log_ud);
-        set_env("LLAMA_LONGHAUL_STORE_VERIFY", nullptr);
 
-        // the store was read once, every miss came from it, and the file was not read after that
-        const bool verified = log.find("each chunk read back and compared") != std::string::npos;
-        if (ok && verified != (sc.verify == nullptr)) {
+        // the store was read once, and every device that caches layers copied its misses from it
+        auto count = [&](const char * s) {
+            size_t n = 0;
+            for (size_t pos = log.find(s); pos != std::string::npos; pos = log.find(s, pos + 1)) {
+                n++;
+            }
+            return n;
+        };
+        if (ok && n_dev_used != rc.devs.size()) {
             ok = false;
-            detail += ", read back " + std::string(verified ? "on" : "off");
+            detail += ", layers on " + std::to_string(n_dev_used) + " of " + std::to_string(rc.devs.size()) + " GPUs";
         }
-        if (ok && (log.find("misses copied from the store on") == std::string::npos || log.find("from the store ") == std::string::npos)) {
+        if (ok && count("llama_moe_store: reading ") != 1) {
             ok = false;
-            detail += ", no copies from the store in the log";
+            detail += ", the store was read " + std::to_string(count("llama_moe_store: reading ")) + " times";
+        }
+        if (ok && (count("misses copied from RAM") != rc.devs.size() || count("from RAM ") == 0)) {
+            ok = false;
+            detail += ", no copies from RAM in the log";
         }
         if (!ok) {
             fprintf(stderr, "%s", log.c_str());
         }
-        LOG("LongHaul %s, store on %s, %s: %s (%s)\n", label.c_str(), ggml_backend_dev_name(gpu2), sc.name, ok ? "OK" : "FAIL", detail.c_str());
+        LOG("LongHaul %s, RAM store, %s: %s (%s)\n", label.c_str(), rc.name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
         all_ok = all_ok && ok;
     }
 
-    // the store holds no layers
+    // the whole store or nothing: no room for it fails the load, and so does the expert split
     struct error_case {
         const char *                    name;
         std::vector<ggml_backend_dev_t> devs;
-        ggml_backend_dev_t              store;
+        llama_split_mode                split_mode;
+        const char *                    headroom; // LLAMA_LONGHAUL_RAM_HEADROOM in MiB, nullptr = default
+        const char *                    error;    // part of the message
     };
-    const error_case errors[] = {
-        { "store is a second layer GPU",    { gpu, gpu2 }, gpu2 },
-        { "store is the GPU of the layers", { gpu },       gpu  },
+    std::vector<error_case> errors = {
+        { "no room in RAM", { gpu }, LLAMA_SPLIT_MODE_LAYER, "1000000000", "the LongHaul RAM store needs" },
     };
+    if (gpu2 != nullptr) {
+        errors.push_back({ "expert split", { gpu, gpu2 }, LLAMA_SPLIT_MODE_EXPERT, nullptr, "does not support the expert split" });
+    }
     for (const error_case & ec : errors) {
+        // the library logs the reason, the test sees only that the load failed
+        std::string log;
+        ggml_log_callback log_cb;
+        void * log_ud;
+        llama_log_get(&log_cb, &log_ud);
+        llama_log_set([](ggml_log_level, const char * text, void * ud) { ((std::string *) ud)->append(text); }, &log);
+        set_env("LLAMA_LONGHAUL_RAM_HEADROOM", ec.headroom);
         FILE * file = fopen(path.c_str(), "rb");
         GGML_ASSERT(file != nullptr);
         bool failed = false;
         try {
-            get_model_and_ctx(nullptr, file, seed, stdev, ec.devs, LLAMA_SPLIT_MODE_LAYER, nullptr, size_mid, {}, nullptr, 0, nullptr,
-                LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_AUTO, ec.store);
+            get_model_and_ctx(nullptr, file, seed, stdev, ec.devs, ec.split_mode, nullptr, 2*size_mid, {}, nullptr, 0, nullptr,
+                LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_AUTO, true);
         } catch (const std::exception &) {
             failed = true;
         }
         fclose(file);
-        LOG("LongHaul %s, store error, %s: %s\n", label.c_str(), ec.name, failed ? "OK" : "FAIL (no error)");
-        all_ok = all_ok && failed;
+        set_env("LLAMA_LONGHAUL_RAM_HEADROOM", nullptr);
+        llama_log_set(log_cb, log_ud);
+        const bool ok = failed && log.find(ec.error) != std::string::npos;
+        if (!ok) {
+            fprintf(stderr, "%s", log.c_str());
+        }
+        LOG("LongHaul %s, RAM store error, %s: %s\n", label.c_str(), ec.name, ok ? "OK" : failed ? "FAIL (another error)" : "FAIL (no error)");
+        all_ok = all_ok && ok;
     }
     return all_ok;
 }
@@ -2136,8 +2170,8 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             if (gpu2 != nullptr) {
                 all_ok = test_longhaul_two_gpus(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
                 all_ok = test_longhaul_expert_split(label, path, seed, stdev, gpu, gpu2, cache_size(n_slots_mid), size_min, tokens, logits_ref) && all_ok;
-                all_ok = test_longhaul_store(label, path, seed, stdev, gpu, gpu2, size_min, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
             }
+            all_ok = test_longhaul_ram(label, path, seed, stdev, gpu, gpu2, size_min, cache_size(n_slots_mid), tokens, logits_ref) && all_ok;
 
             // a cache that cannot hold the experts of one token, no cache without the test hook, and no GPU are errors
             if (&v == &av.variants.front() && type_exps == GGML_TYPE_COUNT) {

@@ -360,7 +360,7 @@ struct cmd_params {
     std::vector<int>                 n_ubatch;
     std::vector<int>                 lh_cache; // LongHaul cache in MiB
     std::vector<size_t>              lh_cache_dev; // LongHaul cache per device in bytes (0 = from lh_cache), the same for all tests
-    ggml_backend_dev_t               lh_store;     // LongHaul store, the same for all tests, nullptr for none
+    bool                             lh_ram;       // LongHaul RAM store, the same for all tests
     std::vector<ggml_type>           type_k;
     std::vector<ggml_type>           type_v;
     std::vector<ggml_type>           type_k_swa; // GGML_TYPE_COUNT: same as type_k
@@ -413,7 +413,7 @@ static const cmd_params cmd_params_defaults = {
     /* n_ubatch             */ { 512 },
     /* lh_cache             */ { 512 },
     /* lh_cache_dev         */ {},
-    /* lh_store             */ nullptr,
+    /* lh_ram               */ false,
     /* type_k               */ { GGML_TYPE_F16 },
     /* type_v               */ { GGML_TYPE_F16 },
     /* type_k_swa           */ { GGML_TYPE_COUNT },
@@ -494,7 +494,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
     printf("  -lhc, --longhaul-cache <size>                     LongHaul expert cache, e.g. 512M,1G (default: %sM)\n", join(cmd_params_defaults.lh_cache, ",").c_str());
     printf("  -lhcd, --longhaul-cache-device <s0/s1/...>        LongHaul expert cache per device in the order of the devices, 0 = from -lhc, e.g. 12G/4G\n");
-    printf("  -lhs, --longhaul-store <dev>                      LongHaul: a GPU that holds a copy of all experts and no layers, e.g. CUDA1 (default: none)\n");
+    printf("  -lhr, --longhaul-ram                              LongHaul: keep a copy of all experts in RAM, misses are copied from it (default: disabled)\n");
     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
     printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
     printf("  -ctks, --cache-type-k-swa <t>                     K type of the sliding-window cache (default: same as -ctk)\n");
@@ -706,18 +706,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         throw std::invalid_argument("invalid LongHaul cache size: " + sizes[j]);
                     }
                 }
-            } else if (arg == "-lhs" || arg == "--longhaul-store") {
-                if (++i >= argc) {
-                    invalid_param = true;
-                    break;
-                }
-                ggml_backend_dev_t dev = ggml_backend_dev_by_name(argv[i]);
-                if (dev == nullptr || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
-                    fprintf(stderr, "error: -lhs %s is not a GPU (see --list-devices)\n", argv[i]);
-                    invalid_param = true;
-                    break;
-                }
-                params.lh_store = dev;
+            } else if (arg == "-lhr" || arg == "--longhaul-ram") {
+                params.lh_ram = true;
             } else if (arg == "-ctk" || arg == "--cache-type-k" || arg == "-ctv" || arg == "--cache-type-v" ||
                        arg == "-ctks" || arg == "--cache-type-k-swa" || arg == "-ctvs" || arg == "--cache-type-v-swa") {
                 if (++i >= argc) {
@@ -1336,7 +1326,7 @@ struct cmd_params_instance {
     int                n_ubatch;
     int                lh_cache;
     std::vector<size_t> lh_cache_dev;
-    ggml_backend_dev_t lh_store;
+    bool               lh_ram;
     ggml_type          type_k;
     ggml_type          type_v;
     ggml_type          type_k_swa;
@@ -1378,7 +1368,7 @@ struct cmd_params_instance {
         mparams.lazy_mode     = lazy_mode;
         mparams.tp_attn       = tp_attn;
         mparams.kv_gpu        = kv_gpu;
-        mparams.longhaul_store = lh_store;
+        mparams.longhaul_ram  = lh_ram;
         mparams.tokenize_on_kv_gpu = kv_gpu >= 0;
         mparams.main_gpu      = main_gpu;
         mparams.tensor_split  = tensor_split.data();
@@ -1428,7 +1418,7 @@ struct cmd_params_instance {
         return model == other.model && n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
                split_mode == other.split_mode &&
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
-               load_mode == other.load_mode && lazy_mode == other.lazy_mode && tp_attn == other.tp_attn && kv_gpu == other.kv_gpu && lh_store == other.lh_store &&
+               load_mode == other.load_mode && lazy_mode == other.lazy_mode && tp_attn == other.tp_attn && kv_gpu == other.kv_gpu && lh_ram == other.lh_ram &&
                devices == other.devices && no_host == other.no_host && repack == other.repack &&
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
@@ -1550,7 +1540,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .lh_cache              = */ lhc,
                 /* .lh_cache_dev          = */ params.lh_cache_dev,
-                /* .lh_store              = */ params.lh_store,
+                /* .lh_ram                = */ params.lh_ram,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
                 /* .type_k_swa            = */ tks,
@@ -1599,7 +1589,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .lh_cache              = */ lhc,
                 /* .lh_cache_dev          = */ params.lh_cache_dev,
-                /* .lh_store              = */ params.lh_store,
+                /* .lh_ram                = */ params.lh_ram,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
                 /* .type_k_swa            = */ tks,
@@ -1648,7 +1638,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .lh_cache              = */ lhc,
                 /* .lh_cache_dev          = */ params.lh_cache_dev,
-                /* .lh_store              = */ params.lh_store,
+                /* .lh_ram                = */ params.lh_ram,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
                 /* .type_k_swa            = */ tks,
