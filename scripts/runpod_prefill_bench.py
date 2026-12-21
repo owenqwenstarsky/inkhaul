@@ -146,7 +146,8 @@ def summarize_result(
     chunks_seen: int,
     out_chars: int,
 ) -> Dict[str, Any]:
-    moe = timings.get("moe_cache") if isinstance(timings.get("moe_cache"), dict) else {}
+    moe_raw = timings.get("moe_cache")
+    moe: Dict[str, Any] = moe_raw if isinstance(moe_raw, dict) else {}
     prompt_ms = float(timings.get("prompt_ms", 0.0) or 0.0)
     pre_mib = float(moe.get("prefill_read_mib", 0.0) or 0.0)
     pre_ms = float(moe.get("prefill_read_ms", 0.0) or 0.0)
@@ -237,8 +238,8 @@ def main() -> int:
             )
             row = {"target": length, "repeat": rep, "tag": tag, **tok_info, **res}
             all_rows.append(row)
-            if row["ttft_ms"] is not None:
-                run_ttfts.append(row["ttft_ms"])
+            if res["ttft_ms"] is not None:
+                run_ttfts.append(res["ttft_ms"])
         if len(run_ttfts) >= 2:
             print(  # noqa: NP100
                 f"[len={length}] median TTFT={statistics.median(run_ttfts):.1f} ms, "

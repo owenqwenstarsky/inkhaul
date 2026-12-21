@@ -19,7 +19,7 @@ import math
 import struct
 import sys
 from dataclasses import dataclass
-from typing import BinaryIO, Dict, List, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, List, Sequence, Tuple
 
 STAGING_MIN_BYTES = 8 * 1024 * 1024
 
@@ -71,7 +71,7 @@ class SimStats:
     pre_jobs: int = 0
 
 
-def read_exact(f: BinaryIO, fmt: str) -> Tuple[object, ...]:
+def read_exact(f: BinaryIO, fmt: str) -> Tuple[Any, ...]:
     size = struct.calcsize(fmt)
     data = f.read(size)
     if len(data) != size:
@@ -86,26 +86,13 @@ def read_trace(path: str) -> Tuple[TraceHeader, List[TraceRecord]]:
             raise ValueError(f"unsupported trace magic {magic!r}, expected b'MCT1'")
 
         n_layer, n_expert_used, n_groups = read_exact(f, "<III")
-        assert isinstance(n_layer, int)
-        assert isinstance(n_expert_used, int)
-        assert isinstance(n_groups, int)
-
         groups: List[TraceGroup] = []
         for _ in range(n_groups):
             dev_id, n_expert, n_layers_g = read_exact(f, "<III")
-            assert isinstance(dev_id, int)
-            assert isinstance(n_expert, int)
-            assert isinstance(n_layers_g, int)
             layers = list(read_exact(f, f"<{n_layers_g}I"))
             split, split_sum, host_bytes, dev_host_bytes, alignment, n_tensors = read_exact(
                 f, "<ddQQQI"
             )
-            assert isinstance(split, float)
-            assert isinstance(split_sum, float)
-            assert isinstance(host_bytes, int)
-            assert isinstance(dev_host_bytes, int)
-            assert isinstance(alignment, int)
-            assert isinstance(n_tensors, int)
             expert_sizes = list(read_exact(f, f"<{n_tensors}Q"))
             groups.append(
                 TraceGroup(
