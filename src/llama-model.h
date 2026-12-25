@@ -432,6 +432,7 @@ struct llama_model {
 
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
+    int32_t          main_gpu() const;
     llama_tp_attn    tp_attn() const;
     bool no_alloc() const;
 

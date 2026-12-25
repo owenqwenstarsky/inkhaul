@@ -2172,6 +2172,17 @@ common_params common_base_params_to_speculative(const common_params & params) {
         std::fill(std::begin(result.tensor_split), std::end(result.tensor_split), 0.0f);
     }
 
+    // the cache sizes are in the order of the devices of the target, the draft model can have other devices
+    if (has_draft && !result.longhaul_cache_sizes.empty()) {
+        std::fill(result.longhaul_cache_sizes.begin(), result.longhaul_cache_sizes.end(), 0);
+        for (size_t i = 0; i < std::min(result.devices.size(), result.longhaul_cache_sizes.size()); ++i) {
+            const auto it = std::find(params.devices.begin(), params.devices.end(), result.devices[i]);
+            if (result.devices[i] != nullptr && it != params.devices.end()) {
+                result.longhaul_cache_sizes[i] = params.longhaul_cache_sizes[it - params.devices.begin()];
+            }
+        }
+    }
+
     result.cache_type_k  = params_spec.cache_type_k;
     result.cache_type_v  = params_spec.cache_type_v;
     result.n_outputs_max = params.n_parallel;

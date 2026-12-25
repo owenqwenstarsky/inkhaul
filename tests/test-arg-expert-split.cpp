@@ -259,6 +259,18 @@ int main(void) {
         assert(draft.longhaul_cache_sizes.empty());
     }
 
+    // the cache sizes per device follow the devices of the draft model
+    {
+        assert(parse_ok({ "-dev", d0 + "," + d1, "-lhcd", d0 + "=2G," + d1 + "=1G" }, params));
+        params.speculative.draft.mparams.path = "draft.gguf";
+        const common_params draft_same = common_base_params_to_speculative(params);
+        assert(draft_same.longhaul_cache_sizes == params.longhaul_cache_sizes);
+        params.speculative.draft.devices = { devs[1], nullptr };
+        const common_params draft_d1 = common_base_params_to_speculative(params);
+        assert(draft_d1.longhaul_cache_sizes[0] == 1ull << 30);
+        assert(draft_d1.longhaul_cache_sizes[1] == 0);
+    }
+
     // a draft model leaves the tensor split, by default it goes whole on the first local GPU
     {
         assert(parse_ok({ "-sm", "tensor", "-ts", "3,1" }, params));

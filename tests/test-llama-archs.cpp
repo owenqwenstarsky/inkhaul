@@ -1606,6 +1606,12 @@ static ggml_backend_dev_t get_gpu(const char * name, ggml_backend_dev_t skip) {
     return nullptr;
 }
 
+// the expert split runs on Metal and RPC devices only, see llama_moe_cache
+static bool supports_expert_split(ggml_backend_dev_t dev) {
+    const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return strcmp(reg_name, "MTL") == 0 || strcmp(reg_name, "RPC") == 0;
+}
+
 // LongHaul with the layers split over two GPUs: each GPU caches the experts of its layers in its own banks
 // size_dev is the budget that the GPU with the smallest share of a split gets, the logits must match the reference
 // a small model can have all its layers on one GPU in some splits, but at least one split must use both
@@ -1749,7 +1755,9 @@ static bool test_longhaul_ram(const std::string & label, const std::string & pat
             ok = false;
             detail += ", the store was read " + std::to_string(count("llama_moe_store: reading ")) + " times";
         }
-        if (ok && (count("misses copied from RAM") != rc.devs.size() || count("from RAM ") == 0)) {
+        // a device with only dense layers has no cache
+        const size_t n_caches = count("LongHaul cache size = ");
+        if (ok && (n_caches == 0 || count("misses copied from RAM") != n_caches || count("from RAM ") == 0)) {
             ok = false;
             detail += ", no copies from RAM in the log";
         }
@@ -1771,7 +1779,7 @@ static bool test_longhaul_ram(const std::string & label, const std::string & pat
     std::vector<error_case> errors = {
         { "no room in RAM", { gpu }, LLAMA_SPLIT_MODE_LAYER, "1000000000", "the LongHaul RAM store needs" },
     };
-    if (gpu2 != nullptr) {
+    if (gpu2 != nullptr && supports_expert_split(gpu) && supports_expert_split(gpu2)) {
         errors.push_back({ "expert split", { gpu, gpu2 }, LLAMA_SPLIT_MODE_EXPERT, nullptr, "does not support the expert split" });
     }
     for (const error_case & ec : errors) {
@@ -2373,6 +2381,10 @@ static std::vector<double> get_measured_shares(const std::string & log) {
 static bool test_longhaul_expert_split(const std::string & label, const std::string & path, const size_t seed, const float stdev,
         ggml_backend_dev_t gpu, ggml_backend_dev_t gpu2, const size_t size_dev, const size_t size_min,
         const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    if (!supports_expert_split(gpu) || !supports_expert_split(gpu2)) {
+        LOG("LongHaul %s, expert split: SKIP (needs Metal or RPC devices)\n", label.c_str());
+        return true;
+    }
     struct expert_case {
         const char *        name;
         float               ts[2];
@@ -4777,6 +4789,129 @@ static int test_tensor_fit(const std::string & arch_filter, const size_t seed, c
         }
         std::filesystem::remove(path);
     }
+    return all_ok ? 0 : 1;
+}
+
+// LongHaul over two GPUs, measured without allocating: --fit lowers the context until each device fits, not only their sum,
+// and with -sm none the cache size per device follows main_gpu
+static int test_longhaul_fit(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const llm_arch arch = LLM_ARCH_QWEN35MOE;
+    if (!arch_matches(arch_filter, arch)) {
+        return 0;
+    }
+    ggml_backend_dev_t gpu  = get_gpu(target_backend, nullptr);
+    ggml_backend_dev_t gpu2 = target_backend == nullptr ? get_gpu(nullptr, gpu) : nullptr;
+    if (gpu == nullptr || gpu2 == nullptr) {
+        LOG("LongHaul fit: SKIP (needs two GPUs, GGML_METAL_DEVICES=2 gives two)\n");
+        return 0;
+    }
+    constexpr size_t   MiB         = 1024*1024;
+    constexpr uint32_t n_ctx_train = 262144;
+    constexpr uint32_t n_ctx_min   = 4096;
+    const ggml_log_level log_level = GGML_LOG_LEVEL_ERROR;
+
+    // enough layers for a full attention layer, and so a KV cache, on each GPU
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 8);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_CONTEXT_LENGTH).c_str(), n_ctx_train);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(), 16);
+    const std::string path = get_tmp_gguf_path();
+    {
+        llama_model_ptr model_cpu = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_model_save_with_meta(model_cpu.get(), gguf_ctx.get(), path.c_str());
+    }
+    const std::vector<std::string> paths = { path };
+
+    std::vector<ggml_backend_dev_t> devs_param = { gpu, gpu2, nullptr };
+    std::vector<float> ts(llama_max_devices(), 0.0f);
+    ts[0] = 1.0f;
+    ts[1] = 1.0f;
+    llama_model_params mparams = llama_model_default_params();
+    mparams.devices      = devs_param.data();
+    mparams.tensor_split = ts.data();
+    mparams.progress_callback = silent_model_load_progress;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_seq_max = 1;
+    cparams.longhaul_cache_size = 64*MiB;
+
+    auto measure = [&](const llama_model_params & mp, const llama_context_params & cparams_base, uint32_t n_ctx) {
+        llama_context_params cp = cparams_base;
+        cp.n_ctx = n_ctx;
+        std::vector<ggml_backend_dev_t> devs;
+        uint32_t ngl = 0, nct = 0, nex = 0;
+        return common_get_device_memory_data(paths, &mp, &cp, devs, ngl, nct, nex, log_level);
+    };
+    auto used = [](const common_device_memory_data & d) { return d.model + d.context + d.compute; };
+
+    bool all_ok = true;
+    for (size_t j_short = 0; j_short < 2; j_short++) {
+        bool ok = true;
+        std::string detail;
+        try {
+            const common_device_memory_data_vec dmd_max = measure(mparams, cparams, n_ctx_train);
+            const common_device_memory_data_vec dmd_q   = measure(mparams, cparams, n_ctx_train/4);
+            if (used(dmd_max[j_short]) <= used(dmd_q[j_short])) {
+                throw std::runtime_error(string_format("the memory of device %zu does not depend on the context", j_short));
+            }
+            // one device has room for a quarter of the trained context, the other one for much more than all of it
+            std::vector<size_t> margins(llama_max_devices(), 0);
+            margins[j_short] = dmd_q[j_short].free - used(dmd_q[j_short]);
+
+            std::vector<llama_model_tensor_buft_override> tbo(llama_max_tensor_buft_overrides());
+            std::vector<float> ts_fit(llama_max_devices(), 0.0f);
+            llama_model_params   mp = mparams;
+            llama_context_params cp = cparams;
+            cp.n_ctx = 0;
+            const common_params_fit_status status = common_fit_params(paths, &mp, &cp, ts_fit.data(), tbo.data(), margins.data(), n_ctx_min, nullptr, log_level);
+            if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS || cp.n_ctx > n_ctx_train/4 + 256 || cp.n_ctx < n_ctx_train/4 - n_ctx_train/16) {
+                throw std::runtime_error(string_format("fit gave status %d and a context of %u, expected about %u", status, cp.n_ctx, n_ctx_train/4));
+            }
+            detail = string_format("context %u of %u", cp.n_ctx, n_ctx_train);
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        LOG("LongHaul fit, device %zu is short: %s (%s)\n", j_short, ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    }
+
+    // the sizes are in the order of the devices given to the model, which keeps only main_gpu
+    for (int32_t main_gpu = 0; main_gpu < 2; main_gpu++) {
+        bool ok = true;
+        std::string detail;
+        try {
+            llama_model_params mp = mparams;
+            mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+            mp.main_gpu   = main_gpu;
+
+            // the smaller size of the two is the one of main_gpu, both hold less than all experts
+            std::vector<size_t> sizes(llama_max_devices(), 0);
+            sizes[main_gpu]     = 8*MiB;
+            sizes[1 - main_gpu] = 16*MiB;
+            llama_context_params cp = cparams;
+            cp.longhaul_cache_sizes = sizes.data();
+            const size_t context_sizes = measure(mp, cp, n_ctx_min)[0].context;
+
+            // the same cache as a total
+            cp.longhaul_cache_sizes = nullptr;
+            cp.longhaul_cache_size  = 8*MiB;
+            const size_t context_ref = measure(mp, cp, n_ctx_min)[0].context;
+            cp.longhaul_cache_size  = 16*MiB;
+            const size_t context_other = measure(mp, cp, n_ctx_min)[0].context;
+            if (context_ref == context_other) {
+                throw std::runtime_error("the memory does not depend on the cache size");
+            }
+            if (context_sizes != context_ref) {
+                throw std::runtime_error(string_format("%zu bytes, expected %zu", context_sizes, context_ref));
+            }
+        } catch (const std::exception & err) {
+            ok = false;
+            detail = err.what();
+        }
+        LOG("LongHaul cache size per device, -sm none -mg %d: %s%s%s\n", main_gpu, ok ? "OK" : "FAIL", detail.empty() ? "" : ", ", detail.c_str());
+        all_ok = all_ok && ok;
+    }
+
+    std::filesystem::remove(path);
     return all_ok ? 0 : 1;
 }
 
@@ -7305,6 +7440,7 @@ int main(int argc, char ** argv) {
         ret = test_tensor_syncs(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_tensor_layer_inp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_tensor_fit(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_longhaul_fit(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul_nextn(LLM_ARCH_BAILINGMOE3, arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_longhaul_nextn(LLM_ARCH_GLM5_NEXT,   arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;

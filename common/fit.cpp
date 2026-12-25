@@ -462,8 +462,10 @@ static void common_params_fit_impl(
 
     // -sm tensor: every device holds its share of every layer, so only the context size can change
     // --kv-remote (kv_gpu): the layers stay on their devices and the KV device holds none, the same applies
-    if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR || mparams->kv_gpu >= 0) {
-        const char * mode = mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR ? "-sm tensor" : "--kv-remote";
+    // LongHaul on several devices: all layers stay on the GPUs and the experts on disk, the same applies
+    if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR || mparams->kv_gpu >= 0 || (hp_lh && nd > 1)) {
+        const char * mode = mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR ? "-sm tensor" : mparams->kv_gpu >= 0 ? "--kv-remote" : "LongHaul";
+        const char * hint = hp_lh ? ", use a smaller --longhaul-cache" : "";
         // the memory that the device with the largest deficit still misses at a measurement
         auto worst_deficit = [&](const dmds_t & dmds, size_t & id_worst) {
             int64_t worst = INT64_MIN;
@@ -481,8 +483,8 @@ static void common_params_fit_impl(
             const int64_t deficit = worst_deficit(dmds_full, id_worst);
             throw common_params_fit_exception(string_format(
                 "with %s only the context size can change, %s needs %" PRId64 " MiB more at a context size of %" PRIu32
-                "; lower -c, change -ts or quantize the KV cache (-ctk, -ctv)",
-                mode, ggml_backend_dev_name(devs[id_worst]), deficit/MiB, cparams->n_ctx));
+                "; lower -c, change -ts or quantize the KV cache (-ctk, -ctv)%s",
+                mode, ggml_backend_dev_name(devs[id_worst]), deficit/MiB, cparams->n_ctx, hint));
         }
 
         cparams->n_ctx = n_ctx_min_total;
@@ -492,8 +494,8 @@ static void common_params_fit_impl(
         if (deficit_min > 0) {
             throw common_params_fit_exception(string_format(
                 "with %s the model does not fit even at a context size of %" PRIu32 ", %s needs %" PRId64 " MiB more"
-                "; change -ts or add a device",
-                mode, cparams->n_ctx, ggml_backend_dev_name(devs[id_worst]), deficit_min/MiB));
+                "; change -ts or add a device%s",
+                mode, cparams->n_ctx, ggml_backend_dev_name(devs[id_worst]), deficit_min/MiB, hint));
         }
 
         // the memory of each device grows linearly with the context, each device allows the context at which it reaches its target

@@ -1738,6 +1738,10 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+int32_t llama_model::main_gpu() const {
+    return params.main_gpu;
+}
+
 bool llama_model::no_alloc() const {
     return params.no_alloc;
 }
