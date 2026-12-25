@@ -428,6 +428,7 @@ extern "C" {
         size_t longhaul_cache_size; // LongHaul: device cache in bytes for the experts kept on disk (default: 512 MiB, must be > 0 for such models)
         // LongHaul: cache size in bytes per device of the model, size: llama_max_devices(), 0 = not set (NULL: none set)
         // longhaul_cache_size is then the total of the devices that are not set
+        // the order is the one of llama_model_params.devices, also with LLAMA_SPLIT_MODE_NONE, which uses only the size of main_gpu
         const size_t * longhaul_cache_sizes;
 
         // Abort callback

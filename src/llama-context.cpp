@@ -254,6 +254,10 @@ llama_context::llama_context(
     cparams.longhaul_cache_size = params.longhaul_cache_size;
     if (params.longhaul_cache_sizes != nullptr) {
         cparams.longhaul_cache_sizes.assign(params.longhaul_cache_sizes, params.longhaul_cache_sizes + model.n_devices());
+        // the model kept only main_gpu (and the KV device, which holds no experts), the sizes are for all devices it was given
+        if (model.split_mode() == LLAMA_SPLIT_MODE_NONE && model.n_devices() > 0) {
+            cparams.longhaul_cache_sizes[0] = params.longhaul_cache_sizes[model.main_gpu()];
+        }
     }
 
     // resolved after flash attention, see resolve_fused_ops()
