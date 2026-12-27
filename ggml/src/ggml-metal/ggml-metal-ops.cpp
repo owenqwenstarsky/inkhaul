@@ -3482,12 +3482,12 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 // upper bound on the number of entry tiles emitted by kernel_mul_mm_id_map0: the full tiles
 // over all entries plus at most one partial tile per expert
 static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
-    const int64_t ne02 = op->src[0]->ne[2]; // n_expert
+    const int64_t n_expert = ggml_metal_op_mul_mat_id_n_expert(op);
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
     const int64_t n_rows = ne20*ne21;
-    const int64_t tiles  = (n_rows + 31)/32 + (ne02 < n_rows ? ne02 : n_rows) - 1;
+    const int64_t tiles  = (n_rows + 31)/32 + (n_expert < n_rows ? n_expert : n_rows) - 1;
 
     return n_rows < tiles ? n_rows : tiles;
 }
@@ -3505,13 +3505,13 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
 size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
-    const int64_t ne02 = op->src[0]->ne[2]; // n_expert
+    const int64_t n_expert = ggml_metal_op_mul_mat_id_n_expert(op);
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
     // one entry per (expert used, token) pair of ids plus one padding slot per expert
     // (see kernel_mul_mm_id_map0)
-    return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
+    return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + n_expert);
 }
 
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
@@ -3548,7 +3548,23 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     const uint32_t r2 = 1;
     const uint32_t r3 = 1;
 
-    if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
+    const int  n_expert = (int) ggml_metal_op_mul_mat_id_n_expert(op);
+    const bool logical  = ggml_metal_op_mul_mat_id_use_logical(op);
+
+    bool use_mm = ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm);
+
+    ggml_metal_pipeline_with_params pipeline_map0 = {};
+
+    if (use_mm) {
+        pipeline_map0 = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, n_expert, ne20, logical);
+
+        use_mm = n_expert <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_map0) && pipeline_map0.smem <= props_dev->max_theadgroup_memory_size;
+
+        // if the threadgroups of the device are too small for the map, the mat-vec kernels compute the op, but they only take F32 src1
+        GGML_ASSERT(use_mm || op->src[1]->type == GGML_TYPE_F32);
+    }
+
+    if (use_mm) {
         // some Metal matrix data types require aligned pointers
         // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
         //switch (op->src[0]->type) {
@@ -3574,25 +3590,19 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                 ne21, // n_tokens
                 ne20, // n_expert_used
                 nb21,
+                logical ? op->src[3]->nb[1] : nb21,
             };
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
-
-            const size_t smem = pipeline.smem;
-
-            GGML_ASSERT(ne02 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-
-            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
-
-            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_pipeline(enc, pipeline_map0);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_tpe,  2);
             ggml_metal_encoder_set_buffer  (enc, bid_ids,  3);
+            ggml_metal_encoder_set_buffer  (enc, logical ? ggml_metal_get_buffer_id(op->src[3]) : bid_src2, 4);
 
-            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline_map0.smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, n_expert, 1, 1);
         }
 
         // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes

@@ -3444,6 +3444,10 @@ void ggml_mul_mat_set_hint(
     c ~= as[:,:,i] @ b[:,i%r,t], i = ids[e,t] for all e,t in ids
 
     an id of -1 skips the slot: no matrix is selected, c[:,e,t] is set to zero
+
+    optional hint for an as with many matrices, set on c by the caller, that does not change the result: src[3] (i32, the shape of ids)
+    gives every id a number from 0 to op_params[4] - 1, and a backend can group the rows by these numbers instead of the ids
+    all entries of the op with the same number must have the same id, except the skipped ones (id -1), whose numbers are ignored
 */
 struct ggml_tensor * ggml_mul_mat_id(
         struct ggml_context * ctx,

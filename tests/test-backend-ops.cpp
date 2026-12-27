@@ -6319,6 +6319,64 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID on a bank with more matrices than experts, with the logical ids hint (see ggml_mul_mat_id)
+struct test_mul_mat_id_logical : public test_mul_mat_id {
+    const int n_expert;
+
+    std::string vars() override { return test_mul_mat_id::vars() + "," + VAR_TO_STR(n_expert); }
+
+    test_mul_mat_id_logical(ggml_type type_a, int n_mats, int n_expert, int n_used, bool b, int64_t m, int64_t n, int64_t k, bool skip = false)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), n_expert(n_expert) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * logical = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(logical, "logical");
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+        out->src[3] = logical;
+        out->op_params[4] = n_expert;
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // half of the rows go to 3 experts, so there are full and partial tiles, and a token can select an expert twice
+        // the experts are spread over the bank from its last matrix down
+        std::default_random_engine rng(1234);
+        std::vector<int32_t> logical(n_used*n);
+        std::vector<int32_t> ids(n_used*n);
+        for (int64_t r = 0; r < n; r++) {
+            std::vector<int32_t> row(n_used);
+            for (int i = 0; i < n_used; i++) {
+                const int32_t e = rng() % 2 == 0 ? rng() % 3 : rng() % n_expert;
+                logical[r*n_used + i] = e;
+                row[i] = n_mats - 1 - e*(n_mats/n_expert);
+            }
+            if (skip) {
+                mask_skipped_ids(row, r);
+            }
+            std::copy(row.begin(), row.end(), ids.begin() + r*n_used);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            } else {
+                ggml_backend_tensor_set(t, strcmp(t->name, "logical") == 0 ? logical.data() : ids.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        GGML_UNUSED(ctx); // new random ids would not match the logical ones
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -13541,6 +13599,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 1025, 10, false, 64, 33, 256, 0, true));
         test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 2050, 10, true, 64, 33, 256));
+    }
+
+    // banks of the LongHaul cache with more slots than Metal has threads per threadgroup, 1024 slots do not need the logical ids
+    for (int n_mats : {1024, 1025, 3072}) {
+        for (int n : {31, 32, 128}) {
+            for (bool b : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_id_logical(GGML_TYPE_Q4_K, n_mats, 256, 8, b, 65, n, 256));
+                test_cases.emplace_back(new test_mul_mat_id_logical(GGML_TYPE_Q4_K, n_mats, 256, 8, b, 65, n, 256, true));
+            }
+        }
+    }
+    for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_S}) {
+        test_cases.emplace_back(new test_mul_mat_id_logical(ta, 1025, 1024, 10, false, 64, 33, 256)); // the most experts
+        test_cases.emplace_back(new test_mul_mat_id_logical(ta, 1025,  128,  7, false, 64, 33, 256)); // no map kernel for 7 experts used
+        test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32,  256,  7, false, 64, 33, 256)); // the same without the logical ids
+        test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 1024, 16, false, 64, 33, 256)); // the map does not fit the threadgroup memory
+        test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32,  819, 16, false, 64, 33, 256)); // the largest one that does
     }
 
     for (ggml_type type_a : all_types) {

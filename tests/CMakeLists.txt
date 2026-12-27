@@ -338,6 +338,9 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     # calls the Metal backend's graph optimizer and fusion table directly
     llama_build_and_test(test-metal-graph-optimize.cpp  LABEL "main behavior backend"  LINK ggml ggml-metal)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
+    # host code only, it does not use a Metal device
+    llama_build_and_test(test-metal-mul-mat-id.cpp  LABEL "main behavior"  LINK ggml ggml-metal)
+    target_include_directories(test-metal-mul-mat-id PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
@@ -413,6 +416,11 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+
+    if (NOT GGML_BACKEND_DL AND GGML_CPU)
+        # Needs non-public ggml-backend-impl.h and the CPU backend
+        llama_build_and_test(test-moe-cache.cpp  LABEL behavior  LINK llama Threads::Threads)
+    endif()
 endif()
 
 llama_build(test-export-graph-ops.cpp)

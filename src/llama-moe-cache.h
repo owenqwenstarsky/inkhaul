@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 struct llama_model;
@@ -304,11 +305,116 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
 };
 
+// LLAMA_LONGHAUL_PRELOAD: true if all experts of a group can stay in the cache, so that its layers need no lookup
+// remote: the device is not local, traced: LLAMA_MOE_CACHE_TRACE records the lookups
+inline bool llama_moe_cache_can_preload(bool enabled, bool remote, bool split, bool traced, int32_t n_slots, int32_t n_owners, int32_t n_expert) {
+    return enabled && !remote && !split && !traced && n_owners > 0 && n_expert > 0 && (int64_t) n_slots >= (int64_t) n_owners*n_expert;
+}
+
+// the first slot of each layer of a preloaded group, owners[i] is the layer that owns the experts of layer i of the group
+// each owner gets n_expert consecutive slots, a loop pass shares the slots of its owner
+inline std::vector<int32_t> llama_moe_cache_preload_slots(const std::vector<int32_t> & owners, int32_t n_expert) {
+    std::vector<int32_t> res;
+    std::map<int32_t, int32_t> first;
+    for (const int32_t owner : owners) {
+        res.push_back(first.emplace(owner, (int32_t) first.size()*n_expert).first->second);
+    }
+    return res;
+}
+
+// n_slots slots of a bank from slot first, the slot after them is in the bank too because some kernels read past the last expert
+inline ggml_tensor * llama_moe_cache_view(ggml_context * ctx, ggml_tensor * bank, int32_t first, int32_t n_slots) {
+    GGML_ASSERT(first >= 0 && n_slots > 0 && (int64_t) first + n_slots < bank->ne[2]);
+    return ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], n_slots, bank->nb[1], bank->nb[2], first*bank->nb[2]);
+}
+
+// the ubatches of n_ids selected experts that count as prompt processing
+inline bool llama_moe_cache_is_large(size_t n_ids, int32_t n_expert_used) {
+    return n_ids > (size_t) llama_moe_cache_lru::prefill_token_thold*n_expert_used;
+}
+
+// LLAMA_LONGHAUL_ASYNC_UPLOAD: true if the uploads of n_jobs reads overlap with the reads, n_jobs_pf of them are guessed experts
+// ready: the group is on the device of the asynchronous uploads; one read of a small ubatch has nothing to overlap with
+inline bool llama_moe_cache_use_async(bool ready, bool is_large, size_t n_jobs, size_t n_jobs_pf) {
+    return ready && n_jobs_pf == 0 && (is_large || n_jobs > 1);
+}
+
+// host buffers of the reads that go to a bank with an upload, each I/O thread uses its own
+// with events, a thread alternates its buffers and an event per buffer tells when the device has read it
+struct llama_moe_cache_staging {
+    std::vector<uint8_t *>            bufs;                // [n_threads*n_bufs_per_thread]
+    int                               n_bufs_per_thread = 1;
+    std::vector<ggml_backend_event_t> events;              // [bufs.size()], empty without asynchronous uploads
+    std::vector<uint8_t>              inflight;            // [bufs.size()]
+    std::vector<uint8_t>              parity;              // [n_threads]
+    std::mutex                        mtx;                 // the backends do not promise concurrent set_tensor
+
+    // read(buf) fills a buffer, the bank has the data when this returns
+    template <typename F>
+    void upload(ggml_tensor * bank, size_t offs, size_t size, int thread, F && read) {
+        uint8_t * buf = bufs[thread*n_bufs_per_thread];
+        read(buf);
+        std::lock_guard<std::mutex> lock(mtx);
+        ggml_backend_tensor_set(bank, buf, offs, size);
+    }
+
+    // the bank has the data after drain()
+    template <typename F>
+    void upload_async(ggml_backend_t backend, ggml_tensor * bank, size_t offs, size_t size, int thread, F && read) {
+        const int i = thread*n_bufs_per_thread + parity[thread];
+        parity[thread] = (parity[thread] + 1) % n_bufs_per_thread;
+        wait(i);
+        read(bufs[i]);
+        std::lock_guard<std::mutex> lock(mtx);
+        ggml_backend_tensor_set_async(backend, bank, bufs[i], offs, size);
+        ggml_backend_event_record(events[i], backend);
+        inflight[i] = 1;
+    }
+
+    void wait(int i) {
+        if (inflight[i]) {
+            ggml_backend_event_synchronize(events[i]);
+            inflight[i] = 0;
+        }
+    }
+
+    // not while a thread uploads
+    void drain() {
+        for (size_t i = 0; i < inflight.size(); ++i) {
+            wait((int) i);
+        }
+    }
+
+    // drains at the end of a scope, also when a read throws
+    struct drain_guard {
+        llama_moe_cache_staging * staging; // nullptr: nothing to drain
+        ~drain_guard() {
+            if (staging != nullptr) {
+                staging->drain();
+            }
+        }
+    };
+};
+
 // the part of a lookup on one device
 struct llama_moe_cache_part {
-    int32_t       dev   = -1;      // the device of the cache, see llama_moe_cache::backend
+    int32_t       dev   = -1;      // the device of the cache, see llama_moe_cache::backend, -1 if the layer does not read the cache
     ggml_tensor * slots = nullptr; // [n_expert_used, n_tokens] slots of the selected experts, -1 for the experts of other devices (expert split)
+                                   // nullptr if the experts are preloaded, the cached experts are then in the order of the ids
+    ggml_tensor * ids      = nullptr; // [n_expert_used, n_tokens] the selected experts, if the backend can use them to group the rows of a deep bank
+    int32_t       n_expert = 0;       // of ids
 };
+
+// the matmul of the experts in the cache (see llama_moe_cache::get_experts) that ids select
+inline ggml_tensor * llama_moe_cache_mul_mat_id(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * cur, ggml_tensor * ids, const llama_moe_cache_part & part) {
+    ggml_tensor * res = ggml_mul_mat_id(ctx, experts, cur, part.slots != nullptr ? part.slots : ids);
+    if (part.slots != nullptr && part.ids != nullptr) {
+        // hint of ggml_mul_mat_id: the numbers of the selected slots
+        res->src[3]       = part.ids;
+        res->op_params[4] = part.n_expert;
+    }
+    return res;
+}
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
 struct llama_moe_cache_lookup {
@@ -340,8 +446,8 @@ public:
     int64_t max_ubatch() const;
 
     // the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
-    // the expert matmuls then read the cache with the slots in place of the expert ids
-    // returns no slots if the layer is not cached
+    // the expert matmuls then read the cache with the slots in place of the expert ids, or with the ids if the layer is preloaded
+    // returns no parts if the layer is not cached
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
     // aborts if device dev cannot compute op, an expert matmul that reads the cached experts of w

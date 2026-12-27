@@ -1678,6 +1678,39 @@ static bool test_longhaul_expert_split(const std::string & label, const std::str
 
 static std::vector<float> get_logits_steps(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_prompt);
 
+static size_t count_in_log(const std::string & log, const std::string & s) {
+    size_t n = 0;
+    for (size_t pos = log.find(s); pos != std::string::npos; pos = log.find(s, pos + 1)) {
+        n++;
+    }
+    return n;
+}
+
+// checks LLAMA_LONGHAUL_PRELOAD in the log of a context that is freed: n_preload groups read their experts from src ("RAM" or "the files")
+// at startup and have no lookups, the others have a warning if preload is set and do lookups
+// returns what is wrong, empty if nothing is
+static std::string check_preload_log(const std::string & log, const bool preload, const size_t n_preload, const std::string & src) {
+    const size_t n_groups = count_in_log(log, " tokens worth)");
+    if (n_groups == 0 || n_preload > n_groups) {
+        return ", " + std::to_string(n_groups) + " groups in the log";
+    }
+    if (const size_t n = count_in_log(log, " tokens worth), preloaded, no lookups"); n != n_preload) {
+        return ", " + std::to_string(n) + " preloaded groups, expected " + std::to_string(n_preload);
+    }
+    if (count_in_log(log, " layers are not preloaded, ") != (preload ? n_groups - n_preload : 0)) {
+        return ", wrong warnings about groups that are not preloaded";
+    }
+    const size_t n_done = n_preload > 0 ? 1 : 0;
+    if (count_in_log(log, "llama_moe_cache: preloaded the experts of ") != n_done || count_in_log(log, " layers from " + src + " in ") != n_done) {
+        return n_done > 0 ? ", the preload from " + src + " did not complete" : ", unexpected preload";
+    }
+    // the stats of the lookups, one line per batch class that had any
+    if ((count_in_log(log, "llama_moe_cache: ubatch ") > 0) != (n_preload < n_groups)) {
+        return n_preload < n_groups ? ", no lookups" : ", lookups in preloaded layers";
+    }
+    return "";
+}
+
 // LongHaul with the RAM store: all experts read once into host memory, the misses copied from there instead of read from the file
 // the logits must match the reference; with gpu2, the layers split over both GPUs share one store, and the expert split is an error
 // a headroom larger than the RAM fails the load
@@ -1689,6 +1722,7 @@ static bool test_longhaul_ram(const std::string & label, const std::string & pat
         std::vector<ggml_backend_dev_t> devs;
         size_t                          size;
         const float *                   ts; // tensor split, nullptr = by free memory
+        bool                            preload = false; // LLAMA_LONGHAUL_PRELOAD
     };
     // 1/3 puts layers on both GPUs for the archs with few layers, see test_longhaul_two_gpus
     static const float ts_13[2] = { 1.0f, 3.0f };
@@ -1696,6 +1730,7 @@ static bool test_longhaul_ram(const std::string & label, const std::string & pat
         { "smallest cache", { gpu }, size_min,         nullptr },
         { "mid cache",      { gpu }, size_mid,         nullptr },
         { "512 MiB",        { gpu }, 512ull*1024*1024, nullptr },
+        { "512 MiB, preloaded", { gpu }, 512ull*1024*1024, nullptr, true },
     };
     if (gpu2 != nullptr) {
         cases.push_back({ "layer split 1/3 over two GPUs, mid cache", { gpu, gpu2 }, 4*size_mid, ts_13 });
@@ -1713,6 +1748,7 @@ static bool test_longhaul_ram(const std::string & label, const std::string & pat
         bool ok = true;
         std::string detail;
         size_t n_dev_used = 0;
+        set_env("LLAMA_LONGHAUL_PRELOAD", rc.preload ? "1" : nullptr);
         try {
             auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, rc.devs, LLAMA_SPLIT_MODE_LAYER, nullptr, rc.size, {}, rc.ts, 0, nullptr,
                 LLAMA_TP_ATTN_SPLIT, LLAMA_LAZY_MODE_AUTO, true);
@@ -1738,28 +1774,32 @@ static bool test_longhaul_ram(const std::string & label, const std::string & pat
         }
         fclose(file);
         llama_log_set(log_cb, log_ud);
+        set_env("LLAMA_LONGHAUL_PRELOAD", nullptr);
 
         // the store was read once, and every device that caches layers copied its misses from it
-        auto count = [&](const char * s) {
-            size_t n = 0;
-            for (size_t pos = log.find(s); pos != std::string::npos; pos = log.find(s, pos + 1)) {
-                n++;
-            }
-            return n;
-        };
         if (ok && n_dev_used != rc.devs.size()) {
             ok = false;
             detail += ", layers on " + std::to_string(n_dev_used) + " of " + std::to_string(rc.devs.size()) + " GPUs";
         }
-        if (ok && count("llama_moe_store: reading ") != 1) {
+        if (ok && count_in_log(log, "llama_moe_store: reading ") != 1) {
             ok = false;
-            detail += ", the store was read " + std::to_string(count("llama_moe_store: reading ")) + " times";
+            detail += ", the store was read " + std::to_string(count_in_log(log, "llama_moe_store: reading ")) + " times";
         }
         // a device with only dense layers has no cache
-        const size_t n_caches = count("LongHaul cache size = ");
-        if (ok && (n_caches == 0 || count("misses copied from RAM") != n_caches || count("from RAM ") == 0)) {
+        const size_t n_caches = count_in_log(log, "LongHaul cache size = ");
+        if (ok && (n_caches == 0 || count_in_log(log, ", misses copied from RAM") != n_caches)) {
             ok = false;
-            detail += ", no copies from RAM in the log";
+            detail += ", a cache does not use the store";
+        }
+        // the bytes of the misses in the stats, a preload is not in them (the store also logs the speed of the "copies from RAM")
+        if (ok && (count_in_log(log, ", from RAM ") > 0) == rc.preload) {
+            ok = false;
+            detail += rc.preload ? ", misses copied from RAM" : ", no misses copied from RAM";
+        }
+        if (ok) {
+            const std::string err = check_preload_log(log, rc.preload, rc.preload ? count_in_log(log, " tokens worth)") : 0, "RAM");
+            ok = err.empty();
+            detail += err;
         }
         if (!ok) {
             fprintf(stderr, "%s", log.c_str());
@@ -2119,6 +2159,7 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 const char *    io_threads; // LLAMA_LONGHAUL_IO_THREADS, nullptr = default
                 llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO;
                 const char *    prefetch  = nullptr; // LLAMA_LONGHAUL_PREFETCH, nullptr = default
+                const char *    preload   = nullptr; // LLAMA_LONGHAUL_PRELOAD, nullptr = default
             };
             const size_t size_min = cache_size(n_expert_used);
             // 5 slots for 2 experts used, at most one layer less one slot
@@ -2128,6 +2169,9 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 { std::to_string(n_slots_mid) + " slots",   cache_size(n_slots_mid),  nullptr },
                 { std::to_string(n_expert) + " slots",      cache_size(n_expert), nullptr },
                 { "512 MiB",                                512ull*1024*1024,     nullptr },
+                { "512 MiB, preloaded",                     512ull*1024*1024,     nullptr, LLAMA_LAZY_MODE_AUTO, nullptr, "1" },
+                // too small to preload, so it keeps the lookups
+                { std::to_string(n_slots_mid) + " slots, preload", cache_size(n_slots_mid), nullptr, LLAMA_LAZY_MODE_AUTO, nullptr, "1" },
             };
             if (&v == &av.variants.front()) {
                 cases.push_back({ std::to_string(n_expert_used) + " slots, 1 I/O thread", size_min, "1" });
@@ -2141,8 +2185,22 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
             for (const cache_case & cc : cases) {
                 const uint32_t n_ubatch_exp = get_expected_ubatch(groups, n_expert, n_expert_used, alignment, cc.size);
 
+                // the groups with a slot for every expert
+                size_t n_full = 0;
+                const std::vector<int32_t> n_slots = get_group_slots(groups, n_expert, n_expert_used, alignment, cc.size);
+                for (size_t ig = 0; ig < n_slots.size(); ig++) {
+                    n_full += n_slots[ig] == groups[ig].n_layers*(int32_t) n_expert;
+                }
+                GGML_ASSERT(cc.size < 512ull*1024*1024 || n_full == groups.size());
+
+                std::string log;
+                ggml_log_callback log_cb;
+                void * log_ud;
+                llama_log_get(&log_cb, &log_ud);
+                llama_log_set([](ggml_log_level, const char * text, void * ud) { ((std::string *) ud)->append(text); }, &log);
                 set_env("LLAMA_LONGHAUL_IO_THREADS", cc.io_threads);
                 set_env("LLAMA_LONGHAUL_PREFETCH", cc.prefetch);
+                set_env("LLAMA_LONGHAUL_PRELOAD", cc.preload);
                 FILE * file = fopen(path.c_str(), "rb");
                 GGML_ASSERT(file != nullptr);
                 bool ok = true;
@@ -2167,6 +2225,16 @@ static int test_longhaul(const std::string & arch_filter, const size_t seed, con
                 fclose(file);
                 set_env("LLAMA_LONGHAUL_IO_THREADS", nullptr);
                 set_env("LLAMA_LONGHAUL_PREFETCH", nullptr);
+                set_env("LLAMA_LONGHAUL_PRELOAD", nullptr);
+                llama_log_set(log_cb, log_ud);
+                if (ok) {
+                    const std::string err = check_preload_log(log, cc.preload != nullptr, cc.preload != nullptr ? n_full : 0, "the files");
+                    ok = err.empty();
+                    detail += err;
+                }
+                if (!ok) {
+                    fprintf(stderr, "%s", log.c_str());
+                }
                 LOG("LongHaul %s, cache %s: %s (%s)\n", label.c_str(), cc.name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
                 all_ok = all_ok && ok;
             }

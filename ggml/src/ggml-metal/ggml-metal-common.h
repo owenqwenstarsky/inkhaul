@@ -57,6 +57,15 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+// true if the mat-mat path groups the rows by the logical ids of src[3], because src[0] has too many matrices (see ggml_mul_mat_id)
+bool ggml_metal_op_mul_mat_id_use_logical(const struct ggml_tensor * op);
+
+// the experts that the mat-mat path groups the rows by: the logical ones, or all matrices of src[0]
+int64_t ggml_metal_op_mul_mat_id_n_expert(const struct ggml_tensor * op);
+
+// threadgroup memory of kernel_mul_mm_id_map0 for ne20 ids per token
+size_t ggml_metal_op_mul_mat_id_map_smem(int64_t n_expert, int64_t ne20);
+
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 

@@ -1322,13 +1322,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
-          ggml_tensor * slots,
-              int32_t   cache_dev) const {
+    const llama_moe_cache_part & part) const {
     ggml_tensor * w_s = model.get_w_scale(w);
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w, cur, ids) :
-        ggml_mul_mat_id(ctx0, moe_cache->get_experts(w, cache_dev), cur, slots);
+    const bool cached = part.dev >= 0;
+    ggml_tensor * res = cached ?
+        llama_moe_cache_mul_mat_id(ctx0, moe_cache->get_experts(w, part.dev), cur, ids, part) :
+        ggml_mul_mat_id(ctx0, w, cur, ids);
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -1337,8 +1336,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // after the NVFP4 default, so that the policy can request a higher precision
     prec_policy.apply(res, w);
 
-    if (slots != nullptr) {
-        moe_cache->check_op(w, res, cache_dev);
+    if (cached) {
+        moe_cache->check_op(w, res, part.dev);
     }
 
     if (w_s) {
@@ -1904,14 +1903,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
-    // the experts selected by mm_ids, up to the down projection, from the MoE cache of device cache_dev if mm_ids are slots
-    // ids are the selected experts, for the biases and scales
-    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, int32_t cache_dev) {
+    // the experts selected by ids, up to the down projection, from the MoE cache if part has a device
+    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, const llama_moe_cache_part & part) {
         ggml_tensor * up = nullptr;
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cache_dev); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, part); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
@@ -1926,7 +1924,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cache_dev); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(up_exps, cur, ids, part); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -1935,7 +1933,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cache_dev); // [n_ff, n_expert_used, n_tokens]
+                cur = build_lora_mm_id(gate_exps, cur, ids, part); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2036,7 +2034,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cache_dev); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, part); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2095,7 +2093,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (cache.parts.size() <= 1) {
         const llama_moe_cache_part part = cache.parts.empty() ? llama_moe_cache_part{} : cache.parts[0];
-        ggml_tensor * experts = build_experts(cur, selected_experts, part.slots, part.dev);
+        ggml_tensor * experts = build_experts(cur, selected_experts, part);
 
         if (down_exps_b) {
             experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -2113,7 +2111,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         for (const llama_moe_cache_part & part : cache.parts) {
             const int n_nodes_prev = ggml_graph_n_nodes(gf);
 
-            ggml_tensor * part_out = sum_experts(build_experts(cur, selected_experts, part.slots, part.dev));
+            ggml_tensor * part_out = sum_experts(build_experts(cur, selected_experts, part));
             ggml_build_forward_expand(gf, part_out);
 
             // the new nodes run on the device of the part, except the slot lookup, which is already on the home backend
