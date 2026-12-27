@@ -1380,26 +1380,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lm_head_sketch(g
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int n_expert, int ne20, bool logical) {
     char base[256];
     char name[256];
 
     snprintf(base, 256, "kernel_mul_mm_id_map0_ne20_%d", ne20);
-    snprintf(name, 256, "%s_ne02=%d", base, ne02);
+    snprintf(name, 256, "%s_ne02=%d_logical=%d", base, n_expert, logical);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
-        ggml_metal_cv_set_int32(cv, ne02, FC_MUL_MM + 7);
+        ggml_metal_cv_set_int32(cv, n_expert, FC_MUL_MM + 7);
+        ggml_metal_cv_set_bool (cv, logical,  FC_MUL_MM + 8);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
         ggml_metal_cv_free(cv);
     }
 
-    // per expert: entry count + base offset, followed by the staging of the ids of ntg tokens
-    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t);
-    res.smem = GGML_PAD(res.smem, 16);
+    res.smem = ggml_metal_op_mul_mat_id_map_smem(n_expert, ne20);
 
     return res;
 }

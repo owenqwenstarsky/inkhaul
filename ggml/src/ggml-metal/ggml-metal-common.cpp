@@ -44,12 +44,56 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+// kernel_mul_mm_id_map0 runs one thread per expert in one threadgroup
+static constexpr int64_t GGML_METAL_MM_ID_EXPERTS_MAX = 1024;
+
+// the threadgroup memory of every device with simdgroup matrices
+static constexpr size_t GGML_METAL_MM_ID_MAP_SMEM_MAX = 32768;
+
+size_t ggml_metal_op_mul_mat_id_map_smem(int64_t n_expert, int64_t ne20) {
+    // per expert: entry count + base offset, followed by the staging of the ids of one token per thread
+    return GGML_PAD(2*(size_t) n_expert*sizeof(uint32_t) + (size_t) n_expert*ne20*sizeof(uint16_t), 16);
+}
+
+// true if kernel_mul_mm_id_map0 can group the rows of n_expert experts with ne20 ids per token
+static bool ggml_metal_mul_mm_id_map_supported(int64_t n_expert, int64_t ne20) {
+    // must stay in sync with the kernel_mul_mm_id_map0_ne20_<N> templates in mul_mm.metal
+    switch (ne20) {
+        case 1: case 2: case 4: case 5: case 6: case 8: case 9: case 10: case 16: case 22:
+            break;
+        default:
+            return false;
+    }
+
+    return n_expert <= GGML_METAL_MM_ID_EXPERTS_MAX && ggml_metal_op_mul_mat_id_map_smem(n_expert, ne20) <= GGML_METAL_MM_ID_MAP_SMEM_MAX;
+}
+
+bool ggml_metal_op_mul_mat_id_use_logical(const struct ggml_tensor * op) {
+    const ggml_tensor * ids     = op->src[2];
+    const ggml_tensor * logical = op->src[3];
+
+    if (op->src[0]->ne[2] <= GGML_METAL_MM_ID_EXPERTS_MAX || logical == nullptr) {
+        return false;
+    }
+
+    const int64_t n_expert = ggml_get_op_params_i32(op, 4);
+
+    // F16 src1 has no mat-vec kernels to fall back to if the threadgroups of the device are too small, so it does not use the logical ids
+    return logical->type == GGML_TYPE_I32 && ggml_are_same_shape(logical, ids) && logical->nb[0] == sizeof(int32_t) &&
+        op->src[1]->type == GGML_TYPE_F32 &&
+        n_expert > 0 && ggml_metal_mul_mm_id_map_supported(n_expert, ids->ne[0]);
+}
+
+int64_t ggml_metal_op_mul_mat_id_n_expert(const struct ggml_tensor * op) {
+    return ggml_metal_op_mul_mat_id_use_logical(op) ? ggml_get_op_params_i32(op, 4) : op->src[0]->ne[2];
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
-    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne21 >= 32 && ggml_metal_mul_mm_id_map_supported(ggml_metal_op_mul_mat_id_n_expert(op), ne20);
 }
 
 // the most src1 rows of the few-row MMA kernels

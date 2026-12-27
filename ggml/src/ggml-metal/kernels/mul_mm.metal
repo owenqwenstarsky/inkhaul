@@ -8,6 +8,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant bool    FC_mul_mm_id_map0_lids [[function_constant(FC_MUL_MM + 8)]];
 
 // each block_q contains 16*nl weights
 
@@ -233,12 +234,15 @@ kernel void kernel_mul_mm(
 }
 
 
+// FC_mul_mm_id_map0_lids: the matrices of src0 outnumber the threads, so the experts are the logical ids of src3
+// the tiles still name the matrix of src0, which src2 gives for every entry of an expert
 template<short ne20> // n_expert_used
 kernel void kernel_mul_mm_id_map0(
         constant ggml_metal_kargs_mul_mm_id_map0 & args,
         device  const char * src2,
         device        char * htpe,
         device        char * hids,
+        device  const char * src3,
         threadgroup   char * shmem [[threadgroup(0)]],
         ushort tpitg[[thread_position_in_threadgroup]],
         ushort   ntg[[threads_per_threadgroup]]) {
@@ -254,15 +258,17 @@ kernel void kernel_mul_mm_id_map0(
     // pass 1: count the entries of this expert - every occurrence of this expert within the
     // ids is an entry (duplicate ids produce multiple entries for the same token)
     uint32_t n_all = 0;
+    int32_t  last  = 0; // an entry of this expert
 
     for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
         if (i21 + tpitg < args.ne21) {
             device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+            device const int32_t * src3_i32 = (device const int32_t *) (src3 + (i21 + tpitg)*args.nb31);
 
             // 0xFFFF marks a skipped slot, it never matches an expert since ne02 fits in a threadgroup
             FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
                 const int32_t id = src2_i32[i20];
-                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) (FC_mul_mm_id_map0_lids ? src3_i32[i20] : id);
             }
         }
 
@@ -277,6 +283,9 @@ kernel void kernel_mul_mm_id_map0(
 
             FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
                 n_all += sids_t[i20] == ide;
+                if (FC_mul_mm_id_map0_lids) {
+                    last = sids_t[i20] == ide ? (i21 + t)*ne20 + i20 : last;
+                }
             }
         }
 
@@ -285,11 +294,16 @@ kernel void kernel_mul_mm_id_map0(
 
     cnt[ide] = n_all;
 
+    if (FC_mul_mm_id_map0_lids) {
+        // the matrix of this expert, until the prefix sum replaces it
+        bas[ide] = ((device const int32_t *) (src2 + (last/ne20)*args.nb21))[last%ne20];
+    }
+
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
     // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
-    // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
+    // entry tile descriptors of kernel_mul_mm_id: (matrix of src0, first entry, valid rows) per tile
     if (tpitg == 0) {
         constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
 
@@ -299,12 +313,13 @@ kernel void kernel_mul_mm_id_map0(
         device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
 
         for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
-            const uint32_t n = cnt[e];
+            const uint32_t n  = cnt[e];
+            const uint32_t im = FC_mul_mm_id_map0_lids ? bas[e] : e;
 
             bas[e] = base;
 
             for (uint32_t k = 0; k < n; k += NTILE) {
-                tpe_u32[1 + 3*tile    ] = e;
+                tpe_u32[1 + 3*tile    ] = im;
                 tpe_u32[1 + 3*tile + 1] = base + k;
                 tpe_u32[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
 
@@ -327,9 +342,11 @@ kernel void kernel_mul_mm_id_map0(
     for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
         if (i21 + tpitg < args.ne21) {
             device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+            device const int32_t * src3_i32 = (device const int32_t *) (src3 + (i21 + tpitg)*args.nb31);
 
             FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                sids[tpitg*ne20 + i20] = src2_i32[i20];
+                const int32_t id = src2_i32[i20];
+                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) (FC_mul_mm_id_map0_lids ? src3_i32[i20] : id);
             }
         }
 
