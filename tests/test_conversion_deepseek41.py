@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import re
 import tempfile
+from typing import Any
 import unittest
 
 import numpy as np
@@ -31,7 +32,7 @@ QT = gguf.GGMLQuantizationType
 # tokens with the same text after normalization share one Engram id: the case and the spaces around a word do not count
 VOCAB = ["<s>", "</s>", "<pad>", "a", "b", "A", "B", "ab", "Ab", "aB", "\u0120", "\u0120a", "c", "\u010a", "<img>", "\u00e2"]
 
-TEXT_CONFIG = {
+TEXT_CONFIG: dict[str, Any] = {
     "vocab_size": len(VOCAB), "hidden_size": 64, "moe_intermediate_size": 96, "num_hidden_layers": 10,
     "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 64, "qk_rope_head_dim": 16,
     "q_lora_rank": 32, "o_lora_rank": 48, "o_groups": 2, "swiglu_limit": 10.0, "rms_norm_eps": 1e-20,
@@ -50,7 +51,7 @@ TEXT_CONFIG = {
     "num_nextn_predict_layers": 1,
 }
 
-VISION_CONFIG = {
+VISION_CONFIG: dict[str, Any] = {
     "num_hidden_layers": 3, "hidden_size": 32, "num_attention_heads": 2, "intermediate_size": 48, "patch_size": 14,
     "rope_theta": 10000, "downsample_ratio": 3, "max_image_tokens": 1024, "min_pixels": 295936, "max_wh_ratio": None,
 }
