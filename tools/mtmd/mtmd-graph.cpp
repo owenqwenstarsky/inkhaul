@@ -643,6 +643,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_hy_v4>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            {
+                builder = std::make_unique<mtmd_graph_deepseek41v>(ctx, img);
+            } break;
         default:
             GGML_ABORT("missing cgraph builder");
     }

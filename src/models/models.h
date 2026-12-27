@@ -84,6 +84,59 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int                  il);
 };
 
+// mHC residual streams (glm5-next, deepseek41), glm5-next also has delta net layers
+struct llm_build_mhc_base : public llm_build_delta_net_base {
+    llm_build_mhc_base(const llm_graph_params & params);
+
+    // collapse the hc streams with per-stream weights
+    ggml_tensor * build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * weights,
+            int il) const;
+
+    // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
+    ggml_tensor * build_hc_mean(ggml_tensor * x) const;
+
+    // pre holds the weights of build_hc_pre, post / comb feed build_hc_post
+    struct hc_mixes {
+        ggml_tensor * pre;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    hc_mixes build_hc_mixes(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const;
+
+    // build_hc_mixes, with the input already collapsed in cur
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    hc_pre build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const;
+
+    ggml_tensor * build_hc_post(
+            ggml_tensor * x,
+            ggml_tensor * residual,
+            ggml_tensor * post,
+            ggml_tensor * comb,
+            int il) const;
+
+    ggml_tensor * build_hc_sinkhorn(
+            ggml_tensor * comb,
+            int il) const;
+};
+
 // Quant-only stub for mmproj GGUFs
 // none of these are ever called, they only exist to satisfy the llama_model_base interface
 struct llama_model_clip : public llama_model_base {
@@ -513,42 +566,8 @@ struct llama_model_glm5_next : public llama_model_base {
     // k-pool indexer inputs on top of the generic hybrid input
     class llm_graph_input_kpool;
 
-    struct graph : public llm_build_delta_net_base {
+    struct graph : public llm_build_mhc_base {
         graph(const llm_graph_params & params);
-
-        // collapse the hc streams with per-stream weights
-        ggml_tensor * build_hc_pre(
-                ggml_tensor * x,
-                ggml_tensor * weights,
-                int il) const;
-
-        // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
-        ggml_tensor * build_hc_mean(ggml_tensor * x) const;
-
-        // all outputs of the hc mix builder: cur is the collapsed input, post / comb feed build_hc_post
-        struct hc_pre {
-            ggml_tensor * cur;
-            ggml_tensor * post;
-            ggml_tensor * comb;
-        };
-
-        hc_pre build_hc_pre(
-                ggml_tensor * x,
-                ggml_tensor * hc_fn,
-                ggml_tensor * hc_scale,
-                ggml_tensor * hc_base,
-                int il) const;
-
-        ggml_tensor * build_hc_post(
-                ggml_tensor * x,
-                ggml_tensor * residual,
-                ggml_tensor * post,
-                ggml_tensor * comb,
-                int il) const;
-
-        ggml_tensor * build_hc_sinkhorn(
-                ggml_tensor * comb,
-                int il) const;
 
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
@@ -592,6 +611,61 @@ struct llama_model_bailingmoe3 : public llama_model_base {
         ggml_tensor * build_causal_conv1d(llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
                                           int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
                                           int64_t d_conv, int64_t head_dim, int64_t n_head, int64_t n_seq_tokens, int64_t n_seqs, int il);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_deepseek41 : public llama_model_base {
+    llama_model_deepseek41(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    // -1 when the layer has no Engram module, else its index among the Engram layers
+    int engram_index(int il) const;
+
+    // n-gram hash of module e: one row id per (token, column), hashed on the host as ggml has no int64 mul/xor/mod
+    void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
+
+    struct graph : public llm_build_mhc_base {
+        graph(const llm_graph_params & params);
+
+        ggml_tensor * build_engram(
+                const llama_model_deepseek41 & model,
+                ggml_tensor * x,
+                ggml_tensor * rows,
+                int il) const;
+
+        // attention over the window only
+        ggml_tensor * build_raw_attention(
+                llm_graph_input_dsv4_raw * inp_attn,
+                ggml_tensor * q,
+                ggml_tensor * kv,
+                ggml_tensor * sinks,
+                float kq_scale,
+                int il) const;
+
+        ggml_tensor * build_attention(
+                const llama_model_deepseek41 & model,
+                llm_graph_input_dsv4 * inp_dsv4,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
+                ggml_tensor * cand_pin,
+                int il);
+
+        std::vector<ggml_tensor *> topk_of;     // top-k of each index source layer
+        std::vector<ggml_tensor *> comp_row_of; // new compressed rows of each KV source layer, for its mirrors
+        ggml_tensor * cand_sel    = nullptr;    // candidate blocks of the candidate source layer
+        int64_t       cand_n_comp = 0;          // compressed rows the candidate source scored
+
+        // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
+        bool sparse = true;
+
+        // gather path: the selected K rows per (storage layer, top-k source), the sorted top-k and the mask per top-k source
+        std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
+        std::map<int32_t, ggml_tensor *> gather_sel_of;
+        std::map<int32_t, ggml_tensor *> gather_mask_of;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

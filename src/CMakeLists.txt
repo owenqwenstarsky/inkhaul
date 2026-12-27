@@ -24,6 +24,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-iswa.cpp
     llama-kv-cache-dsa.cpp
     llama-kv-cache-dsa-iswa.cpp
+    llama-kv-cache-dsv4.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
     llama-expert-share.cpp

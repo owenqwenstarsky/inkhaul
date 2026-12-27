@@ -74,6 +74,14 @@ struct llama_layer {
     struct ggml_tensor * attn_q_a_norm  = nullptr;
     struct ggml_tensor * attn_kv_a_norm = nullptr;
 
+    // compressed attention (deepseek41)
+    struct ggml_tensor * wkv             = nullptr;
+    struct ggml_tensor * wo_a            = nullptr;
+    struct ggml_tensor * wo_b            = nullptr;
+    struct ggml_tensor * attn_comp_wkv   = nullptr;
+    struct ggml_tensor * attn_comp_wgate = nullptr;
+    struct ggml_tensor * attn_comp_norm  = nullptr;
+
     // ff MoE
     struct ggml_tensor * ffn_gate_inp      = nullptr;
     struct ggml_tensor * ffn_gate_exps     = nullptr;
@@ -89,6 +97,7 @@ struct llama_layer {
 
     // ff bias
     struct ggml_tensor * ffn_exp_probs_b = nullptr;
+    struct ggml_tensor * ffn_exp_probs_b_vl = nullptr; // for image tokens
 
     // KDA (ssm_a and ssm_beta are with the gated delta net tensors below)
     struct ggml_tensor * ssm_q_conv = nullptr;

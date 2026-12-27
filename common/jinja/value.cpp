@@ -1200,8 +1200,8 @@ const func_builtins & value_array_t::get_builtins() const {
             value attribute = args.get_kwarg_or_pos("attribute", 2);
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            string result; // keeps the input marks of the items
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1210,12 +1210,12 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                result.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    result.append(delim);
                 }
             }
-            return mk_val<value_string>(result);
+            return mk_val<value_string>(std::move(result));
         }},
         {"string", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();

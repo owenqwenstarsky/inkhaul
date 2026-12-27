@@ -615,6 +615,34 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
                 set_input_f32("hy_v4_pos_embd", dst);
             } break;
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            {
+                // M-RoPE layout, only the first 2 channels (y, x) are used
+                const int n_patches = pos_w * pos_h;
+                std::vector<int32_t> positions(n_patches * 4, 0);
+                for (int i = 0; i < n_patches; i++) {
+                    positions[i]             = i / pos_w;
+                    positions[n_patches + i] = i % pos_w;
+                }
+                set_input_i32("positions", positions);
+
+                // rows of the graph: the merged patches, then start, end and newline
+                const int n_merge = hparams.n_merge;
+                const int n_llm_w = MTMD_ALIGN(pos_w, n_merge) / n_merge;
+                const int n_llm_h = MTMD_ALIGN(pos_h, n_merge) / n_merge;
+                const int n_grid  = n_llm_w * n_llm_h;
+                std::vector<int32_t> idx;
+                idx.reserve(dsv41_n_block_tokens(n_llm_w, n_llm_h));
+                idx.push_back(n_grid);
+                for (int y = 0; y < n_llm_h; y++) {
+                    for (int x = 0; x < n_llm_w; x++) {
+                        idx.push_back(y * n_llm_w + x);
+                    }
+                    idx.push_back(n_grid + 2);
+                }
+                idx.push_back(n_grid + 1);
+                set_input_i32("layout_idx", idx);
+            } break;
         default:
             GGML_ABORT("Unknown projector type");
     }

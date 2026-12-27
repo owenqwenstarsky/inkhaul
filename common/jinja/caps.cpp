@@ -649,6 +649,11 @@ caps caps_get(jinja::program & prog) {
             }
         }
 
+        // an alias can move a level behind the next ones, so restore the order
+        std::sort(result.reasoning_effort_levels.begin(), result.reasoning_effort_levels.end(), [](const auto & a, const auto & b) {
+            return std::find(candidates.begin(), candidates.end(), a) < std::find(candidates.begin(), candidates.end(), b);
+        });
+
         // a template that renders no level fails the probe for another reason, so its failures say nothing about the levels
         if (!result.reasoning_effort_levels.empty()) {
             result.reasoning_effort_rejected = rejected;

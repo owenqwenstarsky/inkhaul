@@ -3918,6 +3918,124 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // DeepSeek V4.1: DSML tool calls, string="true" is raw text and string="false" is JSON
+    for (const bool tokenized : { true, false }) {
+        auto tst = peg_tester("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja", detailed_debug);
+        if (tokenized) {
+            tst.specials({ "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜" });
+        }
+
+        static common_chat_tool lookup_tool{
+            "search::lookup", "A tool with a namespace and a mixed type",
+            R"({"type":"object","properties":{"q":{"type":"string"},"id":{"anyOf":[{"type":"integer"},{"type":"string"}]},"opts":{"type":"object"}},"required":["q","id"]})",
+        };
+        const std::string call =
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"special_function\">\n"
+            "<｜DSML｜ parameter name=\"arg1\" string=\"false\">1</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>";
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .run();
+
+        // the </think> of the generation prompt is not content
+        for (const auto format : { COMMON_REASONING_FORMAT_AUTO, COMMON_REASONING_FORMAT_NONE }) {
+            tst.test("Hello, world!\nWhat's up?")
+                .enable_thinking(false)
+                .reasoning_format(format)
+                .expect(message_assist)
+                .run();
+        }
+
+        tst.test("I'm\nthinking</think>\n\n" + call)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .expect_grammar()
+            .run();
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?\n\n" + call)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts_content)
+            .run();
+
+        // a call without </think> ends the reasoning
+        tst.test("I'm\nthinking\n\n" + call)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test("\n\n" + call)
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect(message_assist_call)
+            .run();
+
+        // tools are offered but not used
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_thoughts)
+            .run();
+
+        // several calls, arguments out of order, both forms of a mixed type, multi-line text and no arguments
+        tst.test(
+               "</think>\n\n"
+               "<｜DSML｜ calls>\n"
+               "<｜DSML｜ invoke name=\"search::lookup\">\n"
+               "<｜DSML｜ parameter name=\"id\" string=\"false\">7</｜DSML｜ parameter>\n"
+               "<｜DSML｜ parameter name=\"q\" string=\"true\"> a \"b\"\n<c>\n</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n"
+               "<｜DSML｜ invoke name=\"search::lookup\">\n"
+               "<｜DSML｜ parameter name=\"q\" string=\"true\">42</｜DSML｜ parameter>\n"
+               "<｜DSML｜ parameter name=\"id\" string=\"true\">7</｜DSML｜ parameter>\n"
+               "<｜DSML｜ parameter name=\"opts\" string=\"false\">{\"k\": [1, null]}</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n"
+               "<｜DSML｜ invoke name=\"empty_args\">\n\n"
+               "</｜DSML｜ invoke>\n"
+               "</｜DSML｜ calls>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({ lookup_tool, empty_args_tool })
+            .expect_tool_calls({
+                { "search::lookup", R"({"id": 7, "q": " a \"b\"\n<c>\n"})", {} },
+                { "search::lookup", R"({"q": "42", "id": "7", "opts": {"k": [1, null]}})", {} },
+                { "empty_args", "{}", {} },
+            })
+            .run();
+
+        for (const auto format : { COMMON_REASONING_FORMAT_AUTO, COMMON_REASONING_FORMAT_NONE }) {
+            tst.test("I need to output the invoice details in JSON</think>"
+                     R"({"amount": 123.45, "date": "2025-12-03"})")
+                .reasoning_format(format)
+                .json_schema(invoice_schema)
+                .expect_reasoning(format == COMMON_REASONING_FORMAT_NONE ? "" : "I need to output the invoice details in JSON")
+                .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+                .run();
+        }
+
+        tst.test("world!")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .messages({ message_user, message_assist_prefill_content })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_reasoning("I'm thinking")
+            .expect_content("Hello, world!")
+            .run();
+    }
+
     // GLM-5.3-Flash: GLM-4.7 tool call format, the generation prompt always opens the think block (no enable_thinking switch)
     {
         const char * path = "models/templates/GLM-5.3-Flash.jinja";
@@ -5883,6 +6001,92 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
+// DeepSeek V4.1 renders, the expected prompts come from encoding/encoding.py of the model repo
+static void test_deepseek_v4_1_render() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja");
+
+    const std::string BOS = "<｜begin▁of▁sentence｜>";
+    const std::string EOS = "<｜end▁of▁sentence｜>";
+    const std::string M   = "<__media__>";
+    const auto effort = [](int budget) {
+        return "<｜System｜>Reasoning Effort: " + std::to_string(budget) + " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+    };
+    const auto message = [&](const std::string & role, const std::vector<std::string> & parts, const std::string & id = "") {
+        common_chat_msg msg;
+        msg.role         = role;
+        msg.tool_call_id = id;
+        for (const auto & text : parts) {
+            msg.content_parts.push_back({ /* .type = */ text == M ? "media_marker" : "text", /* .text = */ text, /* .name = */ "" });
+        }
+        return msg;
+    };
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message_user };
+    assert_equals(BOS + effort(75) + "<｜User｜>Hey there!<｜Assistant｜><think>",
+                  common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+
+    // the effort is a level or a number
+    for (const auto & [value, budget] : std::vector<std::pair<std::string, int>>{
+            { "\"minimal\"", 50 }, { "\"low\"", 50 }, { "\"medium\"", 75 }, { "\"xhigh\"", 75 }, { "\"max\"", 100 }, { "33", 33 } }) {
+        inputs.chat_template_kwargs = { { "reasoning_effort", value } };
+        assert_equals(BOS + effort(budget) + "<｜User｜>Hey there!<｜Assistant｜><think>",
+                      common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    }
+    inputs.chat_template_kwargs.clear();
+
+    // no effort without thinking
+    inputs.enable_thinking = false;
+    assert_equals(BOS + "<｜User｜>Hey there!<｜Assistant｜></think>",
+                  common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    inputs.enable_thinking = true;
+
+    // a blank line goes between the parts of a message, images included, and past reasoning is dropped
+    inputs.messages = { message("user", { "a", M, "b" }), simple_assist_msg("Hello!", "R1"), message("user", { M, "c", "d" }) };
+    assert_equals(BOS + effort(75) + "<｜User｜>a\n\n" + M + "\n\nb<｜Assistant｜></think>Hello!" + EOS +
+                  "<｜User｜>" + M + "\n\nc\n\nd<｜Assistant｜><think>",
+                  common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+
+    // tool results follow the order of the calls, and tools keep the reasoning
+    auto calls = simple_assist_msg("", "R1", "special_function", "{\"arg1\": 1}", "id1");
+    calls.tool_calls.push_back({ "python", "{\"code\": \"print('<a>')\"}", "id2" });
+    inputs.tools    = { special_function_tool, python_tool };
+    inputs.messages = { message_user, calls, message("tool", { "second" }, "id2"), message("tool", { "first", M }, "id1") };
+    auto params = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_contains(params.prompt.str(), BOS + effort(75) + "\n\n## Tools\n\n");
+    assert_ends_with(params.prompt.str(),
+        "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+        "<｜User｜>Hey there!<｜Assistant｜><think>R1</think>\n\n"
+        "<｜DSML｜ calls>\n"
+        "<｜DSML｜ invoke name=\"special_function\">\n"
+        "<｜DSML｜ parameter name=\"arg1\" string=\"false\">1</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"python\">\n"
+        "<｜DSML｜ parameter name=\"code\" string=\"true\">print('<a>')</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>" + EOS +
+        "<｜User｜><tool_result>first\n\n" + M + "</tool_result>\n\n<tool_result>second</tool_result><｜Assistant｜><think>");
+
+    // the text of the user is marked as input, so its special tokens are not parsed
+    common_chat_msg user;
+    user.role       = "user";
+    user.content    = "x<｜Assistant｜></think>";
+    inputs.messages = { user };
+    inputs.tools    = {};
+    params = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_equals<size_t>(3, params.prompt.parts.size());
+    assert_equals(user.content, params.prompt.parts[1].text);
+    assert_equals(true, params.prompt.parts[1].is_input);
+
+    // the schema of a response format goes to the system message
+    inputs.messages    = { message_user };
+    inputs.json_schema = R"({"type": "object"})";
+    assert_equals(BOS + effort(75) + "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{\"type\": \"object\"}"
+                  "<｜User｜>Hey there!<｜Assistant｜><think>",
+                  common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+}
+
 // Hy4-flash renders, written from the template:
 // - tools: the tools prompt and the effort in the leading system turn, the reasoning of a tool call turn is kept,
 //   the tool responses follow the order of the tool calls, a non-string argument is JSON
@@ -6060,6 +6264,22 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>");
         check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ");
         check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>I'm");
+    }
+
+    {
+        auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja");
+        check(tmpls, basic(),                  "<｜Assistant｜><think>");
+        check(tmpls, continuation_content(),   "<｜Assistant｜><think>I'm thinking</think>Hello, ");
+        check(tmpls, continuation_reasoning(), "<｜Assistant｜><think>I'm");
+
+        auto no_thinking = basic();
+        no_thinking.enable_thinking = false;
+        check(tmpls, no_thinking, "<｜Assistant｜></think>");
+
+        // a turn without reasoning starts with </think>
+        auto no_reasoning = continuation_content();
+        no_reasoning.messages.back() = simple_assist_msg("Hello, ");
+        check(tmpls, no_reasoning, "<｜Assistant｜></think>Hello, ");
     }
 
     {
@@ -6420,6 +6640,7 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/upstage-Solar-Open-100B.jinja", true);
     assert_supports_effort("models/templates/Aleph-Alpha-Kolibri-1.1.jinja", true);
     assert_supports_effort("models/templates/GLM-5.3-Flash.jinja", true);
+    assert_supports_effort("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
     assert_supports_effort("models/templates/Qwen3.8-Flash-Next.jinja", true);
@@ -6442,6 +6663,8 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
     // GLM-5.3-Flash falls back to max, so max renders as an unknown level
     assert_effort_levels("models/templates/GLM-5.3-Flash.jinja", { "low", "high" });
+    // DeepSeek V4.1 takes every level: minimal is an alias of low, and medium to xhigh are the same
+    assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja", { "low", "xhigh", "max" });
 
     auto assert_effort_rejected = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -6454,6 +6677,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/Qwen3.8-Flash-Next.jinja", { "minimal", "high", "max" });
     assert_effort_rejected("models/templates/Qwen4-35B-A3B.jinja", { "minimal", "medium", "max" });
     assert_effort_rejected("models/templates/GLM-5.3-Flash.jinja", {});
+    assert_effort_rejected("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja", {});
 }
 
 // Qwen3.8-Flash-Next: past turns keep their thinking unless preserve_thinking is false, and the effort sets the system text
@@ -6809,6 +7033,7 @@ int main(int argc, char ** argv) {
         test_flint_template();
         test_qwen4_template();
         test_reasoning_effort_off();
+        test_deepseek_v4_1_render();
         test_hy4_flash_render();
         test_prompt_parts();
         test_chat_session();

@@ -145,6 +145,7 @@ class Keys:
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
         CLASSIFIER_FREE_GUIDANCE          = "{arch}.classifier_free_guidance"
         EXPERT_LATENT_LENGTH              = "{arch}.expert_latent_length"
+        HASH_LAYER_COUNT                  = "{arch}.hash_layer_count"
 
     class Attention:
         HEAD_COUNT                   = "{arch}.attention.head_count"
@@ -182,6 +183,10 @@ class Keys:
         LOG_SCALE_FLOOR              = "{arch}.attention.log_scale_floor"
         LOG_SCALE_ALPHA              = "{arch}.attention.log_scale_alpha"
         COMPRESS_RATIOS              = "{arch}.attention.compress_ratios"
+        COMPRESS_ROPE_FREQ_BASE      = "{arch}.attention.compress_rope_freq_base"  # deepseek41
+        OUTPUT_GROUP_COUNT           = "{arch}.attention.output_group_count"       # deepseek41
+        OUTPUT_LORA_RANK             = "{arch}.attention.output_lora_rank"         # deepseek41
+        KV_SOURCE_LAYERS             = "{arch}.attention.kv_source_layers"         # deepseek41
 
         class Indexer:
             HEAD_COUNT             = "{arch}.attention.indexer.head_count"
@@ -192,6 +197,8 @@ class Keys:
             KPOOL_SELECT_TAIL      = "{arch}.attention.indexer.kpool_select_tail"  # glm5-next
             CANDIDATE_BLOCK_SIZE   = "{arch}.attention.indexer.candidate_block_size"
             CANDIDATE_TOP_K_BLOCKS = "{arch}.attention.indexer.candidate_top_k_blocks"
+            CANDIDATE_SOURCE_LAYER = "{arch}.attention.indexer.candidate_source_layer"  # deepseek41
+            SOURCE_LAYERS          = "{arch}.attention.indexer.source_layers"           # deepseek41
             HEAD_COUNT             = "{arch}.attention.indexer.head_count"
             KEY_LENGTH             = "{arch}.attention.indexer.key_length"
             KPOOL                  = "{arch}.attention.indexer.kpool"
@@ -204,7 +211,7 @@ class Keys:
         EPSILON              = "{arch}.hyper_connection.epsilon"              # glm5-next
         MAGNITUDE            = "{arch}.hyper_connection.magnitude"            # hy_v4_flash
 
-    class Engram:  # hy_v4_flash; the table uses the PerLayerEmbedding keys
+    class Engram:  # hy_v4_flash, deepseek41; the table uses the PerLayerEmbedding keys
         PAD_TOKEN_ID         = "{arch}.engram.pad_token_id"
         TOKEN_MAP            = "{arch}.engram.token_map"
 
@@ -362,6 +369,10 @@ class Keys:
         IS_DEEPSTACK_LAYERS   = "clip.vision.is_deepstack_layers"
         FEATURE_LAYERS        = "clip.vision.feature_layer" # Granite4 Vision
         IMAGE_GRID_PINPOINTS  = "clip.vision.image_grid_pinpoints" # Granite4 Vision
+        IMAGE_MIN_PIXELS      = "clip.vision.image_min_pixels" # deepseek41v
+
+        class Projector:
+            SCALE_FACTOR    = "clip.vision.projector.scale_factor" # deepseek41v
 
         class Attention:
             HEAD_COUNT      = "clip.vision.attention.head_count"
@@ -420,6 +431,7 @@ class MODEL_ARCH(IntEnum):
     QWEN4EXP         = auto()
     GLM5_NEXT        = auto()
     HY_V4_FLASH      = auto()
+    DEEPSEEK41       = auto()
 
 
 class MODEL_TENSOR(IntEnum):
@@ -619,6 +631,18 @@ class MODEL_TENSOR(IntEnum):
     ENGRAM_HC_SCALE         = auto()
     INDEXER_KPOOL_VALUE     = auto()
     INDEXER_COMPRESSOR_NORM = auto()
+    # deepseek41
+    ATTN_KV                 = auto()
+    ATTN_OUT_A              = auto()
+    ATTN_OUT_B              = auto()
+    ATTN_COMPRESSOR_WKV     = auto()
+    ATTN_COMPRESSOR_WGATE   = auto()
+    ATTN_COMPRESSOR_NORM    = auto()
+    FFN_EXP_PROBS_B_VL      = auto()
+    # deepseek41 mtmd
+    V_IMAGE_NEWLINE         = auto()
+    V_TOK_EMBD_IMG_START    = auto()
+    V_TOK_EMBD_IMG_END      = auto()
 
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
@@ -635,6 +659,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.QWEN4EXP:         "qwen4exp",
     MODEL_ARCH.GLM5_NEXT:        "glm5-next",
     MODEL_ARCH.HY_V4_FLASH:      "hy_v4_flash",
+    MODEL_ARCH.DEEPSEEK41:       "deepseek41",
 }
 
 
@@ -832,6 +857,17 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ENGRAM_HC_SCALE:         "blk.{bid}.engram_hc_scale",
     MODEL_TENSOR.INDEXER_KPOOL_VALUE:     "blk.{bid}.indexer_compressor_value",
     MODEL_TENSOR.INDEXER_COMPRESSOR_NORM: "blk.{bid}.indexer_compressor_norm",
+    # deepseek41
+    MODEL_TENSOR.ATTN_KV:                 "blk.{bid}.attn_kv",
+    MODEL_TENSOR.ATTN_OUT_A:              "blk.{bid}.attn_output_a",
+    MODEL_TENSOR.ATTN_OUT_B:              "blk.{bid}.attn_output_b",
+    MODEL_TENSOR.ATTN_COMPRESSOR_WKV:     "blk.{bid}.attn_compressor_kv",
+    MODEL_TENSOR.ATTN_COMPRESSOR_WGATE:   "blk.{bid}.attn_compressor_gate",
+    MODEL_TENSOR.ATTN_COMPRESSOR_NORM:    "blk.{bid}.attn_compressor_norm",
+    MODEL_TENSOR.FFN_EXP_PROBS_B_VL:      "blk.{bid}.exp_probs_b_vl",
+    MODEL_TENSOR.V_IMAGE_NEWLINE:         "v.image_newline",
+    MODEL_TENSOR.V_TOK_EMBD_IMG_START:    "v.token_embd.img_start",
+    MODEL_TENSOR.V_TOK_EMBD_IMG_END:      "v.token_embd.img_end",
 }
 
 MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
@@ -857,6 +893,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.V_LAYER_SCALE_2,
         MODEL_TENSOR.V_PRE_NORM,
         MODEL_TENSOR.V_POST_NORM,
+        MODEL_TENSOR.V_IMAGE_NEWLINE,
+        MODEL_TENSOR.V_TOK_EMBD_IMG_START,
+        MODEL_TENSOR.V_TOK_EMBD_IMG_END,
         MODEL_TENSOR.V_ENC_CONV_STEM,
         MODEL_TENSOR.V_ENC_CONV_STEM_NORM,
         MODEL_TENSOR.V_ENC_MSFA_EXP,
@@ -1295,6 +1334,46 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD,
         MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
     ],
+    MODEL_ARCH.DEEPSEEK41: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.PER_LAYER_TOKEN_EMBD,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_SINKS,
+        MODEL_TENSOR.ATTN_Q_A,
+        MODEL_TENSOR.ATTN_Q_A_NORM,
+        MODEL_TENSOR.ATTN_Q_B,
+        MODEL_TENSOR.ATTN_KV,
+        MODEL_TENSOR.ATTN_KV_A_NORM,
+        MODEL_TENSOR.ATTN_OUT_A,
+        MODEL_TENSOR.ATTN_OUT_B,
+        MODEL_TENSOR.ATTN_COMPRESSOR_WKV,
+        MODEL_TENSOR.ATTN_COMPRESSOR_WGATE,
+        MODEL_TENSOR.ATTN_COMPRESSOR_NORM,
+        MODEL_TENSOR.INDEXER_ATTN_K,
+        MODEL_TENSOR.INDEXER_K_NORM,
+        MODEL_TENSOR.INDEXER_ATTN_Q_B,
+        MODEL_TENSOR.INDEXER_PROJ,
+        MODEL_TENSOR.HC_ATTN_FN,
+        MODEL_TENSOR.HC_ATTN_BASE,
+        MODEL_TENSOR.HC_ATTN_SCALE,
+        MODEL_TENSOR.HC_FFN_FN,
+        MODEL_TENSOR.HC_FFN_BASE,
+        MODEL_TENSOR.HC_FFN_SCALE,
+        MODEL_TENSOR.ENGRAM_KV,
+        MODEL_TENSOR.ENGRAM_GATE,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.FFN_EXP_PROBS_B_VL,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+    ],
     MODEL_ARCH.HY_V4_FLASH: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
@@ -1535,6 +1614,7 @@ class VisionProjectorType:
     INKLING2V      = "inkling2v"
     QWEN3VL        = "qwen3vl_merger"
     HY_V4_FLASH    = "hy_v4_flash"
+    DEEPSEEK41V    = "deepseek41v"
 
 
 # Items here are (block size, type size)

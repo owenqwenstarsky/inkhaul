@@ -357,6 +357,10 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(fargc, filtered_argv.data(), params, LLAMA_EXAMPLE_COMMON, print_usage)) {
         return 1;
     }
+    // the experts stay in the mapped file, so that MoE models run without a GPU, see docs/longhaul.md
+    if (getenv("LLAMA_LONGHAUL_RESIDENT") != nullptr) {
+        params.longhaul_cache_size = 0;
+    }
 
     // one model per thread: fitting the params to the free memory would swap in a log callback
     //   that points to the stack of the thread doing the fit, which is only safe while no other

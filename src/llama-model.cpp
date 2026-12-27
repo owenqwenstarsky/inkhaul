@@ -12,6 +12,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa-iswa.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
@@ -47,6 +48,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_bailingmoe3(params);
         case LLM_ARCH_CLIP:
             return new llama_model_clip(params);
+        case LLM_ARCH_DEEPSEEK41:
+            return new llama_model_deepseek41(params);
         case LLM_ARCH_GLM5_NEXT:
             return new llama_model_glm5_next(params);
         case LLM_ARCH_INKLING2:
@@ -932,6 +935,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     std::fill(hparams.ple_head_offsets.begin(),     hparams.ple_head_offsets.end(),     0);
     std::fill(hparams.ple_head_vocab_sizes.begin(), hparams.ple_head_vocab_sizes.end(), 0);
     hparams.is_ple_impl.reset();
+    std::fill(hparams.dsv41_kv_src.begin(),   hparams.dsv41_kv_src.end(),   -1);
+    std::fill(hparams.dsv41_topk_src.begin(), hparams.dsv41_topk_src.end(), -1);
 
     ml.get_key_or_arr(LLM_KV_FEED_FORWARD_LENGTH,  hparams.n_ff_arr,   hparams.n_layer_all, false);
     ml.get_key_or_arr(LLM_KV_ATTENTION_HEAD_COUNT, hparams.n_head_arr, hparams.n_layer_all, false);
@@ -1997,6 +2002,33 @@ void llama_model::print_info() const {
             LLAMA_LOG_INFO("%s: engram modules        = %u\n",     __func__, hparams.ple_n_heads > 0 ? hparams.ple_n_modules : 0);
             LLAMA_LOG_INFO("%s: n_layer_nextn         = %u (not run)\n", __func__, hparams.n_layer_nextn);
         }
+
+        if (arch == LLM_ARCH_DEEPSEEK41) {
+            uint32_t n_csa = 0;
+            uint32_t n_hca = 0;
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                n_csa += hparams.dsv4_compress_ratios[il] == 2;
+                n_hca += hparams.dsv4_compress_ratios[il] == 1;
+            }
+            LLAMA_LOG_INFO("%s: n_lora_q              = %d\n",     __func__, hparams.n_lora_q);
+            LLAMA_LOG_INFO("%s: attn output           = %u groups x rank %u\n", __func__, hparams.dsv4_o_group_count, hparams.dsv4_o_lora_rank);
+            LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp());
+            LLAMA_LOG_INFO("%s: n_expert_shared       = %d\n",     __func__, hparams.n_expert_shared);
+            LLAMA_LOG_INFO("%s: expert_weights_scale  = %.1f\n",   __func__, hparams.expert_weights_scale);
+            LLAMA_LOG_INFO("%s: expert_weights_norm   = %d\n",     __func__, hparams.expert_weights_norm);
+            LLAMA_LOG_INFO("%s: expert_gating_func    = %s\n",     __func__, llama_expert_gating_func_name((llama_expert_gating_func_type) hparams.expert_gating_func));
+            LLAMA_LOG_INFO("%s: hc_mult               = %u\n",     __func__, hparams.dsv4_hc_mult);
+            LLAMA_LOG_INFO("%s: hc_sinkhorn_iters     = %u\n",     __func__, hparams.dsv4_hc_sinkhorn_iters);
+            LLAMA_LOG_INFO("%s: compressed layers     = %u with ratio 2, %u with ratio 1\n", __func__, n_csa, n_hca);
+            LLAMA_LOG_INFO("%s: compress_rope_base    = %.1f\n",   __func__, hparams.dsv4_compress_rope_base);
+            LLAMA_LOG_INFO("%s: indexer               = %u heads x %u, top_k %u\n", __func__,
+                    hparams.indexer_n_head, hparams.indexer_head_size, hparams.indexer_top_k);
+            if (hparams.dsv41_cand_src >= 0) {
+                LLAMA_LOG_INFO("%s: indexer candidates    = %u blocks x %u, from layer %d\n", __func__,
+                        hparams.indexer_cand_top_k_blocks, hparams.indexer_cand_block_size, hparams.dsv41_cand_src);
+            }
+            LLAMA_LOG_INFO("%s: engram modules        = %u\n",     __func__, hparams.ple_n_heads > 0 ? hparams.ple_n_modules : 0);
+        }
     }
 
     vocab.print_info();
@@ -2269,6 +2301,26 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_recr       */ [&](uint32_t il) { return il < hparams.n_layer() &&  hparams.is_recr(il); },
             /* filter_idx        */ [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il); });
     }
+    // deepseek41: a window cache of the last tokens plus the compressed rows and compressor state of the KV source layers
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return new llama_kv_cache_dsv4(
+            /* model      */ *this,
+            /* no_alloc   */ params.no_alloc,
+            /* type_k     */ params.type_k,
+            /* type_v     */ params.type_v,
+            /* type_k_swa */ params.type_k_swa,
+            /* type_v_swa */ params.type_v_swa,
+            /* v_trans    */ !cparams.flash_attn,
+            /* offload    */ cparams.offload_kqv,
+            /* swa_full   */ params.swa_full,
+            /* unified    */ cparams.kv_unified,
+            /* kv_size    */ cparams.n_ctx_seq,
+            /* n_seq_max  */ cparams.n_seq_max,
+            /* n_ubatch   */ cparams.n_ubatch,
+            /* n_rs_seq   */ cparams.n_rs_seq,
+            /* filter     */ nullptr,
+            /* reuse      */ nullptr);
+    }
     // Inkling 2: every layer has attention and short convolution state, some layers use a sliding window
     if (llm_arch_is_hybrid(arch)) {
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
@@ -2520,6 +2572,10 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 }
 
 int32_t llama_model_n_swa(const llama_model * model) {
+    // deepseek41: the compressor state cannot be rebuilt from the window, so the window gives no rollback
+    if (model->arch == LLM_ARCH_DEEPSEEK41) {
+        return 0;
+    }
     return model->hparams.n_swa;
 }
 
@@ -2569,6 +2625,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         // the MLA weights rotate adjacent pairs, MROPE would pair (i, i + n_rot/2)
         // VL files carry mrope sections, but text positions are equal on all axes, so NORM gives the same result
         case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_DEEPSEEK41:
             return LLAMA_ROPE_TYPE_NORM;
 
         // Ling 2.0 ropes the first n_rot dims of each head with rotate_half

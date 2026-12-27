@@ -577,6 +577,94 @@ mtmd_image_preproc_out mtmd_image_preprocessor_inkling2v::preprocess(const mtmd_
     return result;
 }
 
+//
+// mtmd_image_preprocessor_deepseek41v
+//
+
+mtmd_image_size mtmd_image_preprocessor_deepseek41v::get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size) {
+    const int p    = hparams.patch_size;
+    const int cell = p * hparams.n_merge;
+    const int max_n_token = hparams.image_max_pixels / (cell * cell);
+    GGML_ASSERT(max_n_token >= 4);
+
+    int width  = original_size.width;
+    int height = original_size.height;
+    if (width <= 0 || height <= 0) {
+        throw std::runtime_error("invalid image size " + std::to_string(width) + "x" + std::to_string(height));
+    }
+
+    // the truncations are the ones of the reference
+    const int64_t n_pixels = (int64_t) width * height;
+    if (n_pixels < hparams.image_min_pixels) {
+        const double ratio = std::sqrt((double) hparams.image_min_pixels / (double) n_pixels);
+        width  = (int) (width  * ratio);
+        height = (int) (height * ratio);
+    }
+
+    // 64-bit, the token count of a very large image can overflow an int
+    const int64_t n_llm_w = ((int64_t) width  + cell - 1) / cell;
+    const int64_t n_llm_h = ((int64_t) height + cell - 1) / cell;
+    if (n_llm_h * (n_llm_w + 1) + 2 <= max_n_token) {
+        return { MTMD_ALIGN(width, p), MTMD_ALIGN(height, p) };
+    }
+
+    // largest size with the same aspect ratio whose token block fits
+    const double r     = (double) height / width;
+    const double max_w = std::sqrt((max_n_token - 2) / r + 0.25) - 0.5;
+    const double max_h = max_w * r;
+    if (max_w < 1.0) {
+        return { cell, (max_n_token - 2) / 2 * cell }; // a single column
+    }
+    if (max_h < 1.0) {
+        return { (max_n_token - 3) * cell, cell }; // a single row
+    }
+    const double beta = std::min(std::floor(max_w) * cell / width, std::floor(max_h) * cell / height);
+    return {
+        (int) std::floor(width  * beta / p) * p,
+        (int) std::floor(height * beta / p) * p,
+    };
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_deepseek41v::preprocess(const mtmd_image_u8 & img) const {
+    const mtmd_image_size orig = img.get_size();
+    const mtmd_image_size size = get_target_size(hparams, orig);
+
+    // ImageOps.pad of Pillow: resize inside the target, then paste at the center
+    mtmd_image_size inner = size;
+    const double ratio_orig = (double) orig.width / orig.height;
+    const double ratio_size = (double) size.width / size.height;
+    if (ratio_orig > ratio_size) {
+        inner.height = std::max(1, (int) std::nearbyint((double) orig.height / orig.width * size.width));
+    } else if (ratio_orig < ratio_size) {
+        inner.width  = std::max(1, (int) std::nearbyint((double) orig.width / orig.height * size.height));
+    }
+    mtmd_image_u8 resized;
+    img_tool::resize(img, resized, inner, hparams.image_resize_algo, PAD_NONE);
+
+    mtmd_image_u8 padded;
+    if (inner == size) {
+        padded = std::move(resized);
+    } else {
+        padded.set_size(size, img.is_placeholder());
+        img_tool::fill(padded, { 127, 127, 127 });
+        img_tool::composite(padded, resized,
+                (int) std::nearbyint((size.width  - inner.width)  * 0.5),
+                (int) std::nearbyint((size.height - inner.height) * 0.5));
+    }
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, padded, true);
+    if (!img.is_placeholder()) {
+        // the reference rounds the pixels to bf16
+        std::vector<float> buf = output.entries[0].get_ro_buf();
+        for (float & v : buf) {
+            v = ggml_bf16_to_fp32(ggml_fp32_to_bf16(v));
+        }
+        output.entries[0].cpy_buf(buf);
+    }
+    return output;
+}
+
 //#define MTMD_DEBUG_FUNCTIONS
 
 #ifdef MTMD_DEBUG_FUNCTIONS

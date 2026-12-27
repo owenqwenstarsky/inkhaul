@@ -312,6 +312,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 1;
         n_ff    = 192;
         n_layer = 4; // dense + MoE across both sparse and sliding attention layers
+    } else if (arch == LLM_ARCH_DEEPSEEK41) {
+        // window only, Engram, ratio 2 and ratio 1 sources, top-k reuse and an index layer that uses the candidates
+        // head size 64, as the GPU flash attention kernels need
+        n_embd  = 512;
+        n_head  = 8;
+        n_ff    = 1024;
+        n_layer = 6;
     }
 
     uint32_t n_head_kv = n_head;
@@ -320,8 +327,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_FLINT) {
         n_head_kv = 2;
     }
-    if (arch == LLM_ARCH_BAILINGMOE2) {
-        n_head_kv = 1; // GQA, as Ling 2.0
+    if (arch == LLM_ARCH_BAILINGMOE2 || arch == LLM_ARCH_DEEPSEEK41) {
+        n_head_kv = 1; // GQA, as Ling 2.0; deepseek41 has one KV head
     }
     n_layer = std::max(n_layer, n_layer_min);
     n_ff    = std::max(n_ff, n_ff_min);
@@ -629,6 +636,54 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ENGRAM_TOKEN_MAP,           token_map);
     }
 
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       n_embd_head/2);
+        ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,      uint32_t(64));
+
+        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,      uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,        uint32_t(32));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,         std::vector<uint32_t>({0, 0, 2, 2, 1, 1}));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE, 160000.0f);
+        ms.add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,        std::vector<uint32_t>({2, 4}));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,   std::vector<uint32_t>({2, 4, 5}));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, int32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, uint32_t(4096));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   uint32_t(4));
+
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,               uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,             1e-6f);
+        ms.add_kv(LLM_KV_HASH_LAYER_COUNT,                     uint32_t(0));
+        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                     10.0f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,                 1.0f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,                  true);
+
+        // 2 Engram modules of 4 columns each: n-gram size 3, 2 heads per n-gram
+        const std::vector<uint64_t> primes = {101, 103, 107, 109, 113, 127, 131, 137};
+        std::vector<uint64_t> offsets;
+        uint64_t base = 0;
+        for (uint64_t p : primes) {
+            offsets.push_back(base);
+            base += p;
+        }
+        ms.add_kv(LLM_KV_PLE_LAYERS,                 std::vector<uint32_t>({1, 3}));
+        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE,             uint32_t(3));
+        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        uint32_t(2));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(64));
+        ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,      std::vector<uint64_t>({
+                76632096046245, 4839876093313, 35959672319349, 67716810739261, 51510806800915, 30921347202721}));
+        ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,           offsets);
+        ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       primes);
+        ms.add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID,        uint32_t(2));
+        std::vector<int32_t> token_map(n_vocab);
+        for (uint32_t i = 0; i < n_vocab; i++) {
+            token_map[i] = (int32_t) (i % 61);
+        }
+        ms.add_kv(LLM_KV_ENGRAM_TOKEN_MAP,           token_map);
+    }
+
     // dummy tokenizer: token ids are derived from fixed-size chunks and detokenized as hex ids
     {
         std::vector<std::string> tokenizer_list(n_vocab);
@@ -660,6 +715,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
 
         uint32_t gating_func = 2;
         switch (arch) {
+            case LLM_ARCH_DEEPSEEK41:
+                gating_func = 4;
+                break;
             default:
                 break;
         }
@@ -1036,6 +1094,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_FLINT:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_HY_V4_FLASH:
+        case LLM_ARCH_DEEPSEEK41:
             return true;
         default:
             return false;
@@ -6013,9 +6072,10 @@ static int test_state_glm5_next(const std::string & arch_filter, const size_t se
 
 // text, an image of n_img_x*n_img_y embeddings, text, in one batch with M-RoPE positions as mtmd gives them:
 // every image row has the same t position, so the SWA cache cannot free a cell while the image is decoded
+// without mixed: text, image and text in batches of their own, one position per row
 // returns the llama_process error, ret gets the logits of every entry
 static int32_t get_logits_image(llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_text,
-        uint32_t n_img_x, uint32_t n_img_y, const std::vector<float> & embd, std::vector<float> & ret) {
+        uint32_t n_img_x, uint32_t n_img_y, const std::vector<float> & embd, bool mixed, std::vector<float> & ret) {
     const llama_model * model = llama_get_model(lctx);
     const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_embd  = llama_model_n_embd_inp(model);
@@ -6023,6 +6083,35 @@ static int32_t get_logits_image(llama_context * lctx, const std::vector<llama_to
     GGML_ASSERT(tokens.size() >= 2*n_text && embd.size() >= (size_t) n_img*n_embd);
 
     llama_memory_clear(llama_get_memory(lctx), true);
+    if (!mixed) {
+        ret.clear();
+        const uint32_t n_all = 2*n_text + n_img;
+        for (uint32_t i0 = 0; i0 < n_all; ) {
+            const bool     image = i0 == n_text;
+            const uint32_t n     = image ? n_img : n_text;
+            llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
+            for (uint32_t i = 0; i < n; i++) {
+                const int32_t idx = image
+                    ? llama_batch_ext_add_embd(batch.get(), 0, { embd.data() + (size_t) i*n_embd, 1, n_embd })
+                    : llama_batch_ext_add_token(batch.get(), 0, tokens[i0 == 0 ? i : n_text + i]);
+                GGML_ASSERT(idx >= 0);
+                const llama_pos pos = i0 + i;
+                llama_batch_ext_set_pos(batch.get(), idx, &pos);
+                llama_batch_ext_set_output_logits(batch.get(), idx, true);
+            }
+            const int32_t err = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (err != 0) {
+                return err;
+            }
+            for (uint32_t i = 0; i < n; i++) {
+                const float * logits_ith = llama_get_logits_ith(lctx, i);
+                ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+            }
+            i0 += n;
+        }
+        return 0;
+    }
+
     llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
     auto add = [&](int32_t idx, llama_pos t, llama_pos y, llama_pos x) {
         GGML_ASSERT(idx >= 0);
@@ -6055,12 +6144,13 @@ static int32_t get_logits_image(llama_context * lctx, const std::vector<llama_to
     return 0;
 }
 
-// LongHaul with hy_v4_flash: a dense lead layer, latent routed experts, a shared expert, Engram and the pooled indexer
+// LongHaul with an Engram model:
+// - hy_v4_flash: a dense lead layer, latent routed experts, a shared expert and the pooled indexer
+// - deepseek41: every layer is MoE, compressed KV rows shared between the layers and a two level indexer
 // a prompt of 400 tokens, then steps of 1 to 3 tokens; the logits must match the in-memory model
-// every pool is selected: with random weights many pools score exactly 0, and the GPU kernels for other ubatch sizes
-// break these ties in another order (test_hy_v4_flash checks a small top-k on the CPU)
-static int test_longhaul_hy_v4_flash(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
-    const llm_arch arch = LLM_ARCH_HY_V4_FLASH;
+// every pool or row is selected: with random weights many of them score exactly 0, and the GPU kernels for other ubatch sizes
+// break these ties in another order (test_hy_v4_flash and test_deepseek41 check a small top-k on the CPU)
+static int test_longhaul_engram(const llm_arch arch, const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
     if (!arch_matches(arch_filter, arch)) {
         return 0;
     }
@@ -6103,7 +6193,9 @@ static int test_longhaul_hy_v4_flash(const std::string & arch_filter, const size
         gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_USED_COUNT).c_str(),      n_expert_used);
 
         const uint32_t n_layer = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_BLOCK_COUNT).c_str()));
-        const uint32_t n_dense = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_LEADING_DENSE_BLOCK_COUNT).c_str()));
+        // deepseek41 ignores the dense lead count of the fixture
+        const uint32_t n_dense = arch == LLM_ARCH_DEEPSEEK41 ? 0 :
+            gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_LEADING_DENSE_BLOCK_COUNT).c_str()));
 
         if (v.type_exps != GGML_TYPE_COUNT) {
             // quantized experts need rows that are a multiple of the block size
@@ -6298,6 +6390,9 @@ static int test_longhaul_hy_v4_flash(const std::string & arch_filter, const size
             // before LongHaul reduces it to 1 token, so the image fits (a size from 1 token would give 256 cells)
             // a requested n_ubatch of 64 gives 256 cells: decode returns 1, mtmd_helper_decode_image_chunk names the -ub that fits
             // the SWA cache is window-sized, as with the common params (llama_context_default_params uses a full-size one)
+            // deepseek41 gives every row its own position, so there an image fits with any n_ubatch
+            const bool any_ubatch = arch == LLM_ARCH_DEEPSEEK41;
+            const bool mixed      = llama_arch_supports_mixed_batch(arch);
             auto get_ctx_swa = [](llama_model * model, size_t longhaul_cache_size, uint32_t n_ubatch) {
                 llama_context_params ctx_params = llama_context_default_params();
                 ctx_params.n_ctx               = 0;
@@ -6329,22 +6424,22 @@ static int test_longhaul_hy_v4_flash(const std::string & arch_filter, const size
                 }
                 std::vector<float> ref;
                 std::vector<float> out;
-                const int32_t err_ref = get_logits_image(lctx_ref.get(), tokens, n_text, n_img_x, n_img_y, embd, ref);
-                const int32_t err     = get_logits_image(lctx.get(),     tokens, n_text, n_img_x, n_img_y, embd, out);
+                const int32_t err_ref = get_logits_image(lctx_ref.get(), tokens, n_text, n_img_x, n_img_y, embd, mixed, ref);
+                const int32_t err     = get_logits_image(lctx.get(),     tokens, n_text, n_img_x, n_img_y, embd, mixed, out);
                 llama_context_ptr lctx_small = get_ctx_swa(model.get(), reserve(1), 64);
                 if (!lctx_small) {
                     throw std::runtime_error("failed to create llama context");
                 }
                 std::vector<float> out_small;
-                const int32_t err_small = get_logits_image(lctx_small.get(), tokens, n_text, n_img_x, n_img_y, embd, out_small);
+                const int32_t err_small = get_logits_image(lctx_small.get(), tokens, n_text, n_img_x, n_img_y, embd, mixed, out_small);
                 if (err_ref != 0 || err != 0) {
                     ok = false;
                     detail = "decode error " + std::to_string(err_ref) + "/" + std::to_string(err);
-                } else if (err_small != 1) {
+                } else if (err_small != (any_ubatch ? 0 : 1)) {
                     ok = false;
-                    detail = "-ub 64: decode returned " + std::to_string(err_small) + ", expected 1";
+                    detail = "-ub 64: decode returned " + std::to_string(err_small) + ", expected " + (any_ubatch ? "0" : "1");
                 } else {
-                    const double nmse_val = nmse(ref, out);
+                    const double nmse_val = any_ubatch ? std::max(nmse(ref, out), nmse(ref, out_small)) : nmse(ref, out);
                     char buf[64];
                     snprintf(buf, sizeof(buf), "n_ubatch %u, NMSE %.2e", llama_n_ubatch(lctx.get()), nmse_val);
                     detail = buf;
@@ -6585,6 +6680,404 @@ static llama_context_ptr get_ctx_kv(llama_model * model, ggml_type type_k, ggml_
         ctx_params.cb_eval_user_data = cap;
     }
     return llama_context_ptr(llama_init_from_model(model, ctx_params));
+}
+
+// deepseek41, without LongHaul:
+// - files with bad compression, source layer or Engram metadata are refused
+// - a file without Engram and without candidate blocks runs
+// - image positions (embedding input) skip Engram and use their own router bias
+// - chunked decode gives the logits of one batch: compressed rows, compressor state and n-gram history across ubatches
+// - flash attention off (no fused indexer) gives the same logits
+// - the state of a sequence that ends in the middle of a ratio 2 group, restored in a new context
+// - a partial checkpoint restored after another tail, as the prompt cache of the server does
+// - rollback into the middle of a group with n_rs_seq snapshots
+// - 2 sequences in one batch, with split and unified KV cache, give the logits of each sequence alone
+// - quantized caches, and TurboQuant types fall back to q8_0
+// the CPU runs these with a small top-k, so that the selection drops rows; the GPU selects every row, see test_hy_v4_flash
+static int test_deepseek41(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const llm_arch arch = LLM_ARCH_DEEPSEEK41;
+    if (!arch_matches(arch_filter, arch)) {
+        return 0;
+    }
+
+    std::vector<std::pair<std::string, std::vector<ggml_backend_dev_t>>> configs = { { "CPU", {} } };
+    ggml_backend_dev_t gpu = get_gpu(target_backend, nullptr);
+    if (gpu != nullptr) {
+        configs.push_back({ ggml_backend_dev_name(gpu), { gpu } });
+    }
+
+    bool all_ok = true;
+    auto report = [&](const std::string & name, bool ok, const std::string & detail) {
+        LOG("deepseek41 %s: %s (%s)\n", name.c_str(), ok ? "OK" : "FAIL", detail.c_str());
+        all_ok = all_ok && ok;
+    };
+    auto nmse_str = [](double v) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "NMSE %.2e", v);
+        return std::string(buf);
+    };
+    auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
+    auto set_u32s = [&](gguf_context * ctx, llm_kv kv, const std::vector<uint32_t> & v) {
+        gguf_set_arr_data(ctx, key(kv).c_str(), GGUF_TYPE_UINT32, v.data(), v.size());
+    };
+    auto set_u64s = [&](gguf_context * ctx, llm_kv kv, const std::vector<uint64_t> & v) {
+        gguf_set_arr_data(ctx, key(kv).c_str(), GGUF_TYPE_UINT64, v.data(), v.size());
+    };
+    auto remove_engram = [&](gguf_context * ctx) {
+        for (const llm_kv kv : { LLM_KV_PLE_LAYERS, LLM_KV_PLE_NGRAM_SIZE, LLM_KV_PLE_HEADS_PER_NGRAM, LLM_KV_EMBEDDING_LENGTH_PER_LAYER,
+                LLM_KV_PLE_LAYER_MULTIPLIERS, LLM_KV_PLE_HEAD_OFFSETS, LLM_KV_PLE_HEAD_VOCAB_SIZES,
+                LLM_KV_ENGRAM_PAD_TOKEN_ID, LLM_KV_ENGRAM_TOKEN_MAP }) {
+            GGML_ASSERT(gguf_remove_key(ctx, key(kv).c_str()) >= 0);
+        }
+    };
+
+    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+
+    // bad metadata
+    {
+        struct bad_case {
+            const char * name;
+            const char * error;
+            std::function<void(gguf_context *)> edit;
+        };
+        const std::vector<bad_case> cases = {
+            { "short compress_ratios",  "shorter than block_count", [&](gguf_context * c) { set_u32s(c, LLM_KV_ATTENTION_COMPRESS_RATIOS, { 0, 0, 2 }); } },
+            { "compress ratio 3",       "without a matching",       [&](gguf_context * c) { set_u32s(c, LLM_KV_ATTENTION_COMPRESS_RATIOS, { 0, 0, 3, 3, 1, 1 }); } },
+            { "no KV source",           "without a matching",       [&](gguf_context * c) { set_u32s(c, LLM_KV_ATTENTION_KV_SOURCE_LAYERS, { 4 }); } },
+            { "KV source out of range", "out of range",             [&](gguf_context * c) { set_u32s(c, LLM_KV_ATTENTION_KV_SOURCE_LAYERS, { 2, 4, 600 }); } },
+            { "candidate source",       "candidate source layer",   [&](gguf_context * c) { gguf_set_val_i32(c, key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER).c_str(), 3); } },
+            { "candidate block size 0", "candidate block size",     [&](gguf_context * c) { gguf_set_val_u32(c, key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE).c_str(), 0); } },
+            { "output groups",          "output groups",            [&](gguf_context * c) { gguf_set_val_u32(c, key(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT).c_str(), 0); } },
+            { "hash routed layers",     "hash routed layers",       [&](gguf_context * c) { gguf_set_val_u32(c, key(LLM_KV_HASH_LAYER_COUNT).c_str(), 1); } },
+            { "engram bucket count 0",  "bucket range",             [&](gguf_context * c) { set_u64s(c, LLM_KV_PLE_HEAD_VOCAB_SIZES, { 101, 103, 0, 109, 113, 127, 131, 137 }); } },
+            { "engram multipliers",     "metadata is inconsistent", [&](gguf_context * c) { set_u64s(c, LLM_KV_PLE_LAYER_MULTIPLIERS, { 3, 5, 7 }); } },
+        };
+        for (const bad_case & bc : cases) {
+            gguf_context_ptr gguf_bad = get_gguf_ctx(arch, true);
+            bc.edit(gguf_bad.get());
+            bool loaded = false;
+            const std::string log = capture_log([&]() {
+                try {
+                    loaded = get_model(gguf_bad.get(), nullptr, seed, stdev, {}) != nullptr;
+                } catch (const std::exception &) {
+                    loaded = false;
+                }
+            });
+            const bool named = log.find(bc.error) != std::string::npos;
+            report(std::string("refused: ") + bc.name, !loaded && named, loaded ? "loaded" : named ? "refused" : "refused with another error");
+        }
+    }
+
+    // no Engram, no candidate blocks
+    try {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        remove_engram(gguf_ctx.get());
+        for (const llm_kv kv : { LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS,
+                LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE }) {
+            GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), key(kv).c_str()) >= 0);
+        }
+        auto cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+        const std::vector<float> logits_cpu = get_logits(cpu.first.get(), cpu.second.get(), tokens);
+        if (gpu != nullptr) {
+            auto dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, { gpu });
+            const double v = nmse(logits_cpu, get_logits(dev.first.get(), dev.second.get(), tokens));
+            report("no Engram, CPU vs GPU", v <= 1e-4, nmse_str(v));
+        } else {
+            report("no Engram", true, "CPU only");
+        }
+    } catch (const std::exception & err) {
+        report("no Engram", false, err.what());
+    }
+
+    // image positions: with the text router bias they give the logits of the same tokens, with their own bias they do not
+    // the random experts add little to the logits, so the difference is small, but far above the noise of a repeated run (0)
+    try {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        remove_engram(gguf_ctx.get());
+        gguf_set_val_u32(gguf_ctx.get(), key(LLM_KV_EXPERT_COUNT).c_str(), 16);
+        // keep the tensors by name, to change the biases between the runs
+        struct capture_params {
+            tensor_data_params params;
+            std::map<std::string, ggml_tensor *> tensors;
+        };
+        capture_params capture = { { seed, stdev }, {} };
+        llama_model_params model_params = llama_model_default_params();
+        std::vector<ggml_backend_dev_t> no_devs = { nullptr };
+        model_params.devices = no_devs.data();
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), [](ggml_tensor * t, void * ud) {
+            auto * c = (capture_params *) ud;
+            set_tensor_data(t, &c->params);
+            c->tensors[ggml_get_name(t)] = t;
+        }, &capture, model_params));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        const uint32_t n_layer = llama_model_n_layer(model.get());
+        const uint32_t n_embd  = llama_model_n_embd(model.get());
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+        const uint32_t n_img = 40;
+        const ggml_tensor * tok_embd = capture.tensors.at("token_embd.weight");
+        GGML_ASSERT(tok_embd->type == GGML_TYPE_F32);
+        std::vector<float> embd((size_t) n_img*n_embd);
+        for (uint32_t i = 0; i < n_img; i++) {
+            ggml_backend_tensor_get(tok_embd, embd.data() + (size_t) i*n_embd, tokens[i]*tok_embd->nb[1], n_embd*sizeof(float));
+        }
+        auto set_bias_vl = [&](bool same) {
+            for (uint32_t il = 0; il < n_layer; il++) {
+                const std::string prefix = "blk." + std::to_string(il) + ".";
+                const ggml_tensor * text = capture.tensors.at(prefix + "exp_probs_b.bias");
+                ggml_tensor       * vl   = capture.tensors.at(prefix + "exp_probs_b_vl.bias");
+                std::vector<float> bias(ggml_nelements(text));
+                ggml_backend_tensor_get(text, bias.data(), 0, ggml_nbytes(text));
+                if (!same) {
+                    // always route to the first experts, the text bias of set_tensor_data prefers the last ones
+                    for (size_t e = 0; e < bias.size(); e++) {
+                        bias[e] = -100.0f*e;
+                    }
+                }
+                ggml_backend_tensor_set(vl, bias.data(), 0, ggml_nbytes(vl));
+            }
+        };
+        auto run = [&](bool image) {
+            llama_context_ptr lctx = get_ctx(model.get(), 0, GGML_TYPE_F16, 1, false);
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            llama_batch_ext_ptr batch(llama_batch_ext_init(lctx.get()));
+            for (uint32_t i = 0; i < n_img; i++) {
+                const int32_t idx = image
+                    ? llama_batch_ext_add_embd(batch.get(), 0, { embd.data() + (size_t) i*n_embd, 1, n_embd })
+                    : llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
+                GGML_ASSERT(idx >= 0);
+                const llama_pos pos = i;
+                llama_batch_ext_set_pos(batch.get(), idx, &pos);
+                llama_batch_ext_set_output_logits(batch.get(), idx, true);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to decode batch");
+            }
+            std::vector<float> logits;
+            for (uint32_t i = 0; i < n_img; i++) {
+                const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+                logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+            }
+            return logits;
+        };
+        set_bias_vl(true);
+        const std::vector<float> ref = run(false);
+        const double v_same = nmse(ref, run(true));
+        set_bias_vl(false);
+        const double v_text = nmse(ref, run(false));
+        const double v_diff = nmse(ref, run(true));
+        report("image router bias", v_same <= 1e-12 && v_text <= 1e-12 && v_diff > 1e-8,
+                "same bias " + nmse_str(v_same) + ", text " + nmse_str(v_text) + ", other bias " + nmse_str(v_diff));
+    } catch (const std::exception & err) {
+        report("image router bias", false, err.what());
+    }
+
+    // 8 of the compressed rows and 6 candidate blocks of 4, so that both selections drop rows
+    gguf_context_ptr gguf_top_k = get_gguf_ctx(arch, true);
+    gguf_set_val_u32(gguf_top_k.get(), key(LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+    gguf_set_val_u32(gguf_top_k.get(), key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS).c_str(), 6);
+    gguf_context_ptr gguf_all = get_gguf_ctx(arch, true);
+
+    const uint32_t n_prefix = 101; // odd: the prefix ends in the middle of a ratio 2 group
+    const uint32_t n_probe  = 16;
+    const std::vector<llama_token> tokens_long = get_tokens(n_prefix + n_probe + 40, 128, seed + 1);
+
+    for (const auto & [dev_name_base, devs] : configs) {
+        const bool cpu = devs.empty();
+        const std::string dev_name = dev_name_base + (cpu ? ", top-k 8" : ", all rows");
+        try {
+            llama_model_ptr model = get_model(cpu ? gguf_top_k.get() : gguf_all.get(), nullptr, seed, stdev, devs);
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+            struct ctx_opts {
+                uint32_t  n_seq_max  = 1;
+                uint32_t  n_rs_seq   = 0;
+                bool      kv_unified = false;
+                ggml_type type_k     = GGML_TYPE_F16;
+                llama_flash_attn_type flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
+            };
+            auto make_ctx = [&](const ctx_opts & opts) {
+                llama_context_params params = llama_context_default_params();
+                params.n_ctx           = 256*opts.n_seq_max;
+                params.n_threads       = 4;
+                params.n_threads_batch = 4;
+                params.n_ubatch        = 64;
+                params.n_seq_max       = opts.n_seq_max;
+                params.n_rs_seq        = opts.n_rs_seq;
+                params.kv_unified      = opts.kv_unified;
+                params.type_k          = opts.type_k;
+                params.flash_attn_type = opts.flash_attn;
+                llama_context_ptr lctx(llama_init_from_model(model.get(), params));
+                if (!lctx) {
+                    throw std::runtime_error("failed to create llama context");
+                }
+                return lctx;
+            };
+            auto probe_logits = [&](llama_context * lctx, llama_pos pos0) {
+                decode_range(lctx, tokens_long.data() + pos0, n_probe, pos0, 0, true);
+                std::vector<float> ret;
+                for (uint32_t i = 0; i < n_probe; i++) {
+                    const float * logits_ith = llama_get_logits_ith(lctx, i);
+                    ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+                }
+                return ret;
+            };
+
+            const std::vector<float> ref_long = get_logits(model.get(), make_ctx({}).get(), tokens_long);
+
+            // chunked decode vs one batch
+            {
+                const double v = nmse(ref_long, get_logits_steps(model.get(), make_ctx({}).get(), tokens_long, n_prefix));
+                report("steps vs one batch (" + dev_name + ")", v <= 1e-4, nmse_str(v));
+            }
+
+            // flash attention off: F32 masks, no fused indexer and dense attention over all rows
+            {
+                ctx_opts opts;
+                opts.flash_attn = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                llama_context_ptr lctx = make_ctx(opts);
+                const double v  = nmse(ref_long, get_logits(model.get(), lctx.get(), tokens_long));
+                const double v1 = nmse(ref_long, get_logits_steps(model.get(), lctx.get(), tokens_long, n_prefix));
+                report("flash attention off (" + dev_name + ")", v <= 1e-4 && v1 <= 1e-4, nmse_str(v) + ", steps " + nmse_str(v1));
+            }
+
+            // state save/load of a sequence that ends in the middle of a group
+            {
+                llama_context_ptr lctx  = make_ctx({});
+                llama_context_ptr lctx2 = make_ctx({});
+                decode_range(lctx.get(), tokens_long.data(), n_prefix, 0, 0, false);
+                std::vector<uint8_t> state(llama_state_seq_get_size(lctx.get(), 0));
+                if (llama_state_seq_get_data(lctx.get(), state.data(), state.size(), 0) != state.size()) {
+                    throw std::runtime_error("failed to save the sequence state");
+                }
+                const std::vector<float> ref = probe_logits(lctx.get(), n_prefix);
+                if (llama_state_seq_set_data(lctx2.get(), state.data(), state.size(), 0) != state.size()) {
+                    throw std::runtime_error("failed to restore the sequence state");
+                }
+                const double v = nmse(ref, probe_logits(lctx2.get(), n_prefix));
+                report("state save/load (" + dev_name + ")", v <= 1e-10, nmse_str(v));
+            }
+
+            // prompt cache of the server: a checkpoint, another tail that wraps the window, back to the checkpoint, then a new tail
+            for (const uint32_t n_ckpt : { n_prefix, n_prefix - 1 }) {
+                const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+                llama_context_ptr lctx_ref = make_ctx({});
+                llama_context_ptr lctx     = make_ctx({});
+                decode_range(lctx_ref.get(), tokens_long.data(), n_ckpt, 0, 0, false);
+                const std::vector<float> ref = probe_logits(lctx_ref.get(), n_ckpt);
+
+                decode_range(lctx.get(), tokens_long.data(), n_ckpt, 0, 0, false);
+                std::vector<uint8_t> ckpt(llama_state_seq_get_size_ext(lctx.get(), 0, flags));
+                if (llama_state_seq_get_data_ext(lctx.get(), ckpt.data(), ckpt.size(), 0, flags) != ckpt.size()) {
+                    throw std::runtime_error("failed to save the checkpoint");
+                }
+                double v = 0.0;
+                for (uint32_t round = 0; round < 3; round++) {
+                    const uint32_t n_tail = 50 + 25*round;
+                    const std::vector<llama_token> tail = get_tokens(n_tail, 128, seed + 3 + round);
+                    for (uint32_t i = 0; i < n_tail; i += 25) {
+                        decode_range(lctx.get(), tail.data() + i, 25, n_ckpt + i, 0, false);
+                    }
+                    if (llama_state_seq_set_data_ext(lctx.get(), ckpt.data(), ckpt.size(), 0, flags) != ckpt.size()) {
+                        throw std::runtime_error("failed to restore the checkpoint");
+                    }
+                    if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, n_ckpt, -1)) {
+                        throw std::runtime_error("failed to remove the old tail");
+                    }
+                    v = std::max(v, nmse(ref, probe_logits(lctx.get(), n_ckpt)));
+                    // back to the checkpoint, the next round starts from it
+                    if (llama_state_seq_set_data_ext(lctx.get(), ckpt.data(), ckpt.size(), 0, flags) != ckpt.size() ||
+                        !llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, n_ckpt, -1)) {
+                        throw std::runtime_error("failed to restore the checkpoint");
+                    }
+                }
+                report("checkpoint at " + std::to_string(n_ckpt) + " (" + dev_name + ")", v <= 1e-10, nmse_str(v));
+            }
+
+            // rollback of 1 to 5 draft tokens, to even and odd positions
+            for (const uint32_t n_back : { 1u, 2u, 5u }) {
+                ctx_opts opts;
+                opts.n_rs_seq = 8;
+                llama_context_ptr lctx_ref = make_ctx(opts);
+                llama_context_ptr lctx     = make_ctx(opts);
+                decode_range(lctx_ref.get(), tokens_long.data(), n_prefix, 0, 0, false);
+                const std::vector<float> ref = probe_logits(lctx_ref.get(), n_prefix);
+
+                // the rejected tokens are not the ones decoded after the rollback
+                const std::vector<llama_token> draft = get_tokens(n_back, 128, seed + 2);
+                decode_range(lctx.get(), tokens_long.data(), n_prefix, 0, 0, false);
+                decode_range(lctx.get(), draft.data(), n_back, n_prefix, 0, false);
+                if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, n_prefix, -1)) {
+                    throw std::runtime_error("failed to roll back");
+                }
+                const double v = nmse(ref, probe_logits(lctx.get(), n_prefix));
+                report("rollback of " + std::to_string(n_back) + " (" + dev_name + ")", v <= 1e-4, nmse_str(v));
+            }
+
+            // 2 sequences of other tokens in one batch
+            for (const bool unified : { false, true }) {
+                ctx_opts opts;
+                opts.n_seq_max  = 2;
+                opts.kv_unified = unified;
+                llama_context_ptr lctx = make_ctx(opts);
+                const uint32_t n = 60;
+                common_batch batch(lctx.get());
+                for (uint32_t i = 0; i < n; i++) {
+                    batch.add(tokens_long[i],     i, 0, true);
+                    batch.add(tokens_long[n + i], i, 1, true);
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode batch");
+                }
+                std::vector<float> both[2];
+                for (uint32_t i = 0; i < 2*n; i++) {
+                    const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+                    both[i % 2].insert(both[i % 2].end(), logits_ith, logits_ith + n_vocab);
+                }
+                double v = 0.0;
+                for (uint32_t s = 0; s < 2; s++) {
+                    const std::vector<llama_token> seq(tokens_long.begin() + s*n, tokens_long.begin() + (s + 1)*n);
+                    v = std::max(v, nmse(get_logits(model.get(), make_ctx({}).get(), seq), both[s]));
+                }
+                report(std::string("2 sequences, ") + (unified ? "unified" : "split") + " KV (" + dev_name + ")", v <= 1e-4, nmse_str(v));
+            }
+        } catch (const std::exception & err) {
+            report(dev_name, false, err.what());
+        }
+
+        // quantized caches: every row is selected, the quantized index K would change the selection
+        try {
+            llama_model_ptr model = get_model(gguf_all.get(), nullptr, seed, stdev, devs);
+            const ggml_type DEF = GGML_TYPE_COUNT;
+            auto run = [&](ggml_type type_k, std::string & log) {
+                llama_context_ptr lctx;
+                log = capture_log([&]() { lctx = get_ctx_kv(model.get(), type_k, GGML_TYPE_F16, DEF, DEF); });
+                if (!lctx) {
+                    throw std::runtime_error(std::string("failed to create a context with K type ") + ggml_type_name(type_k));
+                }
+                return get_logits_steps(model.get(), lctx.get(), tokens_long, n_prefix);
+            };
+            std::string log;
+            const std::vector<float> ref = run(GGML_TYPE_F16, log);
+            const std::vector<float> q8  = run(GGML_TYPE_Q8_0, log);
+            const double v_q8 = nmse(ref, q8);
+            const double v_q4 = nmse(ref, run(GGML_TYPE_Q4_0, log));
+            report("KV q8_0 (" + dev_name_base + ")", v_q8 > 0.0 && v_q8 <= 1e-4, nmse_str(v_q8));
+            report("KV q4_0 (" + dev_name_base + ")", v_q4 > v_q8 && v_q4 <= 3e-2, nmse_str(v_q4));
+
+            const double v_tbq = nmse(q8, run(GGML_TYPE_TBQ3_0, log));
+            const bool warned = log.find("q8_0") != std::string::npos;
+            report("KV tbq3_0 is q8_0 (" + dev_name_base + ")", v_tbq <= 1e-10 && warned, nmse_str(v_tbq) + (warned ? ", warned" : ", no warning"));
+        } catch (const std::exception & err) {
+            report("KV types (" + dev_name_base + ")", false, err.what());
+        }
+    }
+
+    return all_ok ? 0 : 1;
 }
 
 // llama_rot_inv(llama_rot_fwd(x)) must give x back, with and without the random signs, for n = 32 and 128; returns the worst NMSE
@@ -7452,7 +7945,9 @@ int main(int argc, char ** argv) {
         ret = test_qwen4exp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_qwen4exp_mtp(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         ret = test_state_glm5_next(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
-        ret = test_longhaul_hy_v4_flash(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_longhaul_engram(LLM_ARCH_HY_V4_FLASH, arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_longhaul_engram(LLM_ARCH_DEEPSEEK41,  arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
+        ret = test_deepseek41(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
         return test_hy_v4_flash(arch_filter, seed, stdev, target_backend) != 0 ? 1 : ret;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());

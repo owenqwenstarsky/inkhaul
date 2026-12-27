@@ -197,6 +197,16 @@ struct llama_hparams {
     uint32_t dsv4_hc_mult = 0;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
 
+    // deepseek41: grouped low rank attention output and the rope base of the layers with compressed KV
+    uint32_t dsv4_o_group_count      = 0;
+    uint32_t dsv4_o_lora_rank        = 0;
+    float    dsv4_compress_rope_base = 0.0f;
+    // the layer whose compressed KV / top-k this layer uses, -1 = none
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_kv_src;
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_topk_src;
+    // the layer that picks the candidate blocks, -1 = no candidate selection (sizes are indexer_cand_*)
+    int32_t  dsv41_cand_src = -1;
+
     // 0 = full rank
     uint32_t hc_low_rank = 0;
 

@@ -18,6 +18,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_FLINT      = 5,
     LLAMA_VOCAB_PRE_TYPE_CHATGLM4   = 6,
     LLAMA_VOCAB_PRE_TYPE_HY_V4      = 7,
+    LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM  = 8,
 };
 
 struct LLM_KV;

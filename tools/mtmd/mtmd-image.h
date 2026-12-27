@@ -53,3 +53,11 @@ struct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {
     using mtmd_image_preprocessor::mtmd_image_preprocessor;
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
 };
+
+// resize to a multiple of patch_size with a limit on the token block, the rest is padded with gray
+// ref: plan_image_grid and load_image in inference/image_processor.py of DeepSeek-V4.1-Flash
+struct mtmd_image_preprocessor_deepseek41v : mtmd_image_preprocessor {
+    using mtmd_image_preprocessor::mtmd_image_preprocessor;
+    static mtmd_image_size get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size);
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+};

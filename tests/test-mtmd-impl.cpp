@@ -558,6 +558,251 @@ MAKE_TEST(test_hy_v4_encode) {
 }
 
 //
+// deepseek41v
+//
+
+// tiny random deepseek41v mmproj, with the tensor names of the converter
+static bool write_tiny_deepseek41v(const std::string & fname, int n_img_end = 48) {
+    const int n_embd = 64, n_ff = 96, n_layer = 2, patch_size = 14, n_mmproj = 48;
+
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_context * g = gguf.get();
+    gguf_set_val_str (g, "general.architecture", "clip");
+    gguf_set_val_str (g, KEY_PROJ_TYPE, "deepseek41v");
+    gguf_set_val_bool(g, KEY_HAS_VISION_ENC, true);
+    gguf_set_val_bool(g, KEY_USE_SILU, true);
+    gguf_set_val_u32 (g, "clip.vision.embedding_length", n_embd);
+    gguf_set_val_u32 (g, "clip.vision.feed_forward_length", n_ff);
+    gguf_set_val_u32 (g, "clip.vision.block_count", n_layer);
+    gguf_set_val_u32 (g, "clip.vision.projection_dim", n_mmproj);
+    gguf_set_val_u32 (g, "clip.vision.attention.head_count", 2);
+    gguf_set_val_f32 (g, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+    gguf_set_val_u32 (g, KEY_IMAGE_SIZE, 672);
+    gguf_set_val_u32 (g, KEY_PATCH_SIZE, patch_size);
+    gguf_set_val_u32 (g, KEY_PROJ_SCALE_FACTOR, 3);
+    gguf_set_val_u32 (g, KEY_IMAGE_MIN_PIXELS, 295936);
+    const float mean_std[3] = { 0.5f, 0.5f, 0.5f };
+    gguf_set_arr_data(g, KEY_IMAGE_MEAN, GGUF_TYPE_FLOAT32, mean_std, 3);
+    gguf_set_arr_data(g, KEY_IMAGE_STD,  GGUF_TYPE_FLOAT32, mean_std, 3);
+
+    ggml_init_params params = { 16 * 1024 * 1024, nullptr, false };
+    ggml_context_ptr ctx(ggml_init(params));
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> dist(-0.1f, 0.1f);
+    auto add = [&](const std::string & name, std::vector<int64_t> ne, float base = 0.0f) {
+        ggml_tensor * cur = ggml_new_tensor(ctx.get(), GGML_TYPE_F32, (int) ne.size(), ne.data());
+        ggml_set_name(cur, name.c_str());
+        float * data = (float *) cur->data;
+        for (int64_t i = 0; i < ggml_nelements(cur); i++) {
+            data[i] = base + dist(rng);
+        }
+        gguf_add_tensor(g, cur);
+    };
+
+    add("v.patch_embd.weight", { patch_size, patch_size, 3, n_embd });
+    add("v.patch_embd.bias",   { n_embd });
+    for (int il = 0; il < n_layer; il++) {
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        add(p + "ln1.weight",      { n_embd }, 1.0f);
+        add(p + "attn_qkv.weight", { n_embd, 3 * n_embd });
+        add(p + "attn_qkv.bias",   { 3 * n_embd });
+        add(p + "attn_out.weight", { n_embd, n_embd });
+        add(p + "attn_out.bias",   { n_embd });
+        add(p + "ln2.weight",      { n_embd }, 1.0f);
+        add(p + "ffn_gate.weight", { n_embd, n_ff });
+        add(p + "ffn_up.weight",   { n_embd, n_ff });
+        add(p + "ffn_down.weight", { n_ff, n_embd });
+    }
+    add("v.post_ln.weight", { n_embd }, 1.0f);
+    add("mm.1.weight", { 9 * n_embd, n_mmproj });
+    add("mm.1.bias",   { n_mmproj });
+    add("mm.2.weight", { n_mmproj, n_mmproj });
+    add("mm.2.bias",   { n_mmproj });
+    add("v.token_embd.img_start", { n_mmproj }, 1.0f);
+    add("v.token_embd.img_end",   { n_img_end }, 2.0f);
+    add("v.image_newline",        { n_mmproj }, 3.0f);
+    return gguf_write_to_file(g, fname.c_str(), false);
+}
+
+struct tiny_deepseek41v_file {
+    std::string path;
+    bool ok;
+
+    tiny_deepseek41v_file(int n_img_end = 48) {
+        path = (std::filesystem::temp_directory_path() / ("test-mtmd-deepseek41v-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+        ok = write_tiny_deepseek41v(path, n_img_end);
+    }
+
+    ~tiny_deepseek41v_file() {
+        std::remove(path.c_str());
+    }
+};
+
+MAKE_TEST(test_deepseek41v_n_output_tokens) {
+    tiny_deepseek41v_file file;
+    if (!t.assert_true("write gguf", file.ok)) {
+        return;
+    }
+    mtmd_models models = load_tiny_qwen3vl(file.path, nullptr);
+    const mtmd_model & model = *models.v;
+    t.assert_equal("n_merge", 3, model.hparams.n_merge);
+    t.assert_equal("n_mmproj_embd", 48, model.n_mmproj_embd());
+    t.assert_equal("image_max_tokens", 1024, model.image_max_tokens());
+
+    // expected sizes from plan_image_grid of the reference
+    // { input size, resized size, tokens }
+    const std::vector<std::tuple<mtmd_image_size, mtmd_image_size, int>> cases = {
+        { {  640,  480 }, {  644,   490 },  206 },
+        { {  100,   37 }, {  896,   336 },  186 }, // below min_pixels
+        { {  544,  544 }, {  546,   546 },  184 },
+        { { 2000, 1500 }, { 1512,  1134 }, 1001 }, // above the token limit
+        { { 100000,  3 }, { 42882,   42 }, 1024 }, // a single row
+        { { 3, 100000  }, {   42, 21462 }, 1024 }, // a single column
+    };
+    mtmd_image_preprocessor_deepseek41v preproc(&model);
+    for (const auto & [inp, expected, n_tokens] : cases) {
+        const std::string name = std::to_string(inp.width) + "x" + std::to_string(inp.height);
+        mtmd_image_u8 image;
+        image.set_size(inp, true);
+        const auto result = preproc.preprocess(image);
+        if (!t.assert_equal(name + " one image", size_t(1), result.entries.size())) {
+            continue;
+        }
+        const auto & img = result.entries[0];
+        t.assert_equal(name + " width",  expected.width,  img.nx());
+        t.assert_equal(name + " height", expected.height, img.ny());
+        t.assert_equal(name + " n_output_tokens",   n_tokens, model.n_output_tokens(&img));
+        t.assert_equal(name + " n_output_tokens_x", n_tokens, model.n_output_tokens_x(&img));
+        t.assert_equal(name + " n_output_tokens_y", 1, model.n_output_tokens_y(&img));
+    }
+
+    // a custom limit counts the whole token block, down to the smallest one
+    for (const int max_tokens : { 1, 4, 5, 64, 300 }) {
+        mtmd_model_params params;
+        params.image_max_tokens = max_tokens;
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        const mtmd_models limited = mtmd_model_load(file.path.c_str(), params, ggml_backend_dev_buffer_type(dev));
+        const int limit = std::max(4, max_tokens);
+        t.assert_equal("custom image_max_tokens", limit, limited.v->image_max_tokens());
+        mtmd_image_preprocessor_deepseek41v preproc_limited(limited.v.get());
+        bool ok = true;
+        for (int w = 1; w < 2000; w += 111) {
+            for (int h = 1; h < 2000; h += 111) {
+                mtmd_image_u8 image;
+                image.set_size({ w, h }, true);
+                const auto result = preproc_limited.preprocess(image);
+                const auto & img  = result.entries[0];
+                ok = ok && img.nx() > 0 && img.ny() > 0 && img.nx() % 14 == 0 && img.ny() % 14 == 0;
+                ok = ok && limited.v->n_output_tokens(&img) <= limit;
+            }
+        }
+        t.assert_true("custom limit " + std::to_string(max_tokens), ok);
+    }
+}
+
+MAKE_TEST(test_deepseek41v_preprocess_pad) {
+    tiny_deepseek41v_file file;
+    if (!t.assert_true("write gguf", file.ok)) {
+        return;
+    }
+    mtmd_models models = load_tiny_qwen3vl(file.path, nullptr);
+    mtmd_image_preprocessor_deepseek41v preproc(models.v.get());
+
+    // 640x480 is resized to 644x483 and padded to 644x490 with 4 gray rows on top (3.5 rounds to even) and 3 below
+    mtmd_image_u8 image;
+    image.set_size({ 640, 480 }, false);
+    image.cpy_buf(std::vector<uint8_t>(640 * 480 * 3, 255));
+    const auto result = preproc.preprocess(image);
+    const auto & img  = result.entries[0];
+    const auto & buf  = img.get_ro_buf();
+    const float gray  = ggml_bf16_to_fp32(ggml_fp32_to_bf16((127.0f / 255.0f - 0.5f) / 0.5f));
+    bool ok = true;
+    for (int y = 0; y < img.ny(); y++) {
+        const float expected = y >= 4 && y < 4 + 483 ? 1.0f : gray;
+        for (int x = 0; x < img.nx() * 3; x++) {
+            ok = ok && buf[size_t(y) * img.nx() * 3 + x] == expected;
+        }
+    }
+    t.assert_true("white image between gray rows", ok);
+}
+
+MAKE_TEST(test_deepseek41v_encode) {
+    tiny_deepseek41v_file file;
+    if (!t.assert_true("write gguf", file.ok)) {
+        return;
+    }
+    mtmd_models models_cpu = load_tiny_qwen3vl(file.path, nullptr);
+    ggml_backend_dev_t dev_gpu = mtmd_select_device(true, nullptr);
+    mtmd_models models_gpu;
+    if (dev_gpu) {
+        models_gpu = load_tiny_qwen3vl(file.path, dev_gpu);
+    }
+    const mtmd_model & model = *models_cpu.v;
+    const int n_out = model.n_mmproj_embd();
+    auto read = [&](const ggml_tensor * cur) {
+        std::vector<float> data(ggml_nelements(cur));
+        ggml_backend_tensor_get(cur, data.data(), 0, ggml_nbytes(cur));
+        return data;
+    };
+    const std::vector<float> start   = read(model.token_embd_img_start);
+    const std::vector<float> end     = read(model.token_embd_img_end);
+    const std::vector<float> newline = read(model.image_newline);
+
+    // in patches: 6x3 needs no padding, 7x4 and 5x8 are padded to a multiple of 3, 1x1 is a single token
+    for (const auto & size : std::vector<mtmd_image_size>{ { 6, 3 }, { 7, 4 }, { 5, 8 }, { 1, 1 } }) {
+        const std::string name = std::to_string(size.width) + "x" + std::to_string(size.height);
+        const mtmd_image_f32 img = make_random_image(size.width * 14, size.height * 14);
+        const int ow = (size.width  + 2) / 3;
+        const int oh = (size.height + 2) / 3;
+
+        const std::vector<float> out_cpu = encode_tiny_qwen3vl(model, nullptr, img);
+        if (!t.assert_equal(name + " encode cpu", size_t((ow + 1) * oh + 2) * n_out, out_cpu.size())) {
+            continue;
+        }
+        t.assert_true(name + " finite", std::all_of(out_cpu.begin(), out_cpu.end(), [](float v) { return std::isfinite(v); }));
+
+        auto is_row = [&](int i, const std::vector<float> & embd) {
+            return std::equal(embd.begin(), embd.end(), out_cpu.begin() + size_t(i) * n_out);
+        };
+        bool newline_ok = true;
+        bool image_ok   = true;
+        for (int i = 0; i < (ow + 1) * oh; i++) {
+            if (i % (ow + 1) == ow) {
+                newline_ok = newline_ok && is_row(1 + i, newline);
+            } else {
+                image_ok = image_ok && !is_row(1 + i, newline) && !is_row(1 + i, start) && !is_row(1 + i, end);
+            }
+        }
+        t.assert_true(name + " start token",    is_row(0, start));
+        t.assert_true(name + " end token",      is_row((ow + 1) * oh + 1, end));
+        t.assert_true(name + " newline tokens", newline_ok);
+        t.assert_true(name + " image tokens",   image_ok);
+
+        if (dev_gpu) {
+            const std::vector<float> out_gpu = encode_tiny_qwen3vl(*models_gpu.v, dev_gpu, img);
+            if (t.assert_equal(name + " gpu size", out_cpu.size(), out_gpu.size())) {
+                const float diff = max_abs_diff(out_cpu, out_gpu);
+                t.assert_true(name + " cpu vs " + ggml_backend_dev_name(dev_gpu) + " max diff = " + std::to_string(diff), diff < 1e-2f);
+            }
+        }
+    }
+}
+
+MAKE_TEST(test_deepseek41v_bad_file) {
+    tiny_deepseek41v_file file(47);
+    if (!t.assert_true("write gguf", file.ok)) {
+        return;
+    }
+    bool thrown = false;
+    try {
+        load_tiny_qwen3vl(file.path, nullptr);
+    } catch (const std::runtime_error &) {
+        thrown = true;
+    }
+    t.assert_true("a marker with a wrong size is refused", thrown);
+}
+
+//
 // mtmd temporal merge
 //
 
