@@ -945,7 +945,49 @@ static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 }
 
 
+static void test_executor() {
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_backend_t backend = cpu.get();
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(&backend, nullptr, 1, 128, false, false));
+    for (int run = 0; run < 2; ++run) {
+        ggml_context_ptr ctx(ggml_init({ 65536, nullptr, true }));
+        ggml_tensor * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        ggml_set_input(x);
+        ggml_tensor * a = ggml_scale(ctx.get(), x, 2);
+        int calls = 0;
+        auto execute = [](ggml_backend_t, ggml_tensor * dst, void * data) {
+            if (++*(int *) data == 3) {
+                return GGML_STATUS_ABORTED;
+            }
+            float value;
+            ggml_backend_tensor_get(dst->src[0], &value, 0, sizeof(value));
+            value += 1;
+            ggml_backend_tensor_set(dst, &value, 0, sizeof(value));
+            return GGML_STATUS_SUCCESS;
+        };
+        auto * b = ggml_backend_sched_custom_4d(ctx.get(), GGML_TYPE_F32, 1, 1, 1, 1, &a, 1, backend, execute, &calls);
+        auto * out = ggml_scale(ctx.get(), b, 3);
+        auto * graph = ggml_new_graph_custom(ctx.get(), 128, false);
+        ggml_build_forward_expand(graph, out);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        GGML_ASSERT(ggml_backend_sched_get_n_splits(sched.get()) == 3);
+        for (float v : { 2.f, 4.f }) {
+            ggml_backend_tensor_set(x, &v, 0, sizeof(v));
+            GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+            float result;
+            ggml_backend_tensor_get(out, &result, 0, sizeof(result));
+            GGML_ASSERT(result == (2*v + 1)*3);
+        }
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_ABORTED);
+        ggml_backend_sched_reset(sched.get());
+    }
+}
+
 int main(int argc, char ** argv) {
+    test_executor();
+    if (argc == 2 && strcmp(argv[1], "--executor-only") == 0) {
+        return 0;
+    }
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
             print_log = true;

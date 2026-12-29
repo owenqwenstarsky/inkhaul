@@ -26,11 +26,23 @@ LongHaul is always on for models with experts on disk. These options control it:
 - Layers whose experts have the same types and shapes share one group of slots. When a file gives the experts of some layers other types (common in community quants), each layout is its own group. The budget is then split in two steps: first every group gets the slots for the largest ubatch `U` (`U * n_expert_used` slots, at most all its experts) that fits in half the budget, then the rest is split by the size of each group's experts. The startup log shows the slots of each group and `U`. A file with one layout gets the whole budget, as before. The smallest working cache is the one that gives every group `n_expert_used` slots; a smaller `-lhc` fails with an error that names it.
 - The shared experts of Qwen, Ling, Kolibri, Flint, GLM and Hy4-flash are small and stay in memory. The experts of an MTP block or layer in a main file are not loaded, and the block is not run. The `mtp-*.gguf` draft of a `qwen4exp` model (`--spec-type draft-mtp`) keeps its experts on disk with its own cache, see [MTP](speculative.md#mtp-draft-mtp).
 - The n-gram embedding table of Qwen3.8 and Qwen4 and the Engram table of Hy4-flash (`per_layer_token_embd`) do not go through the cache. They are read on demand from the mapped file, see [Sizing for Qwen3.8-Flash-Next](#sizing-for-qwen38-flash-next) and [Sizing for Hy4-flash](#sizing-for-hy4-flash).
-- Prompt processing also reads through the cache. If the cache cannot hold the experts that one ubatch selects in a layer, `n_ubatch` is reduced at startup (logged as a warning). A larger cache gives larger ubatches and faster prompt processing.
+- By default, prompt processing also reads through the cache in batches that fit one layer. If the cache cannot hold the experts that one ubatch selects in a layer, `n_ubatch` is reduced at startup (logged as a warning). A larger cache gives larger ubatches and faster prompt processing.
 - A Metal or CUDA GPU is required, with all layers on GPUs (the default `-ngl`). The layers can be split over several GPUs, or over several laptops with RPC (see [Several laptops](#several-laptops)): each device caches the experts of its own layers in its own memory.
 - `--fit` reduces the context size if needed, but it does not offload fewer layers or move experts to the CPU. If the model does not fit, use a smaller `-lhc` or context.
 
 The budget covers the expert cache only. The resident weights, the KV cache, the compute buffers and the staging buffers (32 MiB) come on top.
+
+## Experimental expert streaming
+
+Add `--longhaul-stream-prefill` to an existing single-GPU command, for example with `-np 1 -lhc 512M -ub 512`. The flag is off by default. It targets disk-backed `qwen4exp` and `bailingmoe3` contexts where the startup log would otherwise reduce `n_ubatch`. With Qwen4-35B-A3B Q4_K_M and a 512 MiB cache the ordinary limit is 17 tokens. At 1 GiB the cache already fits a layer and the flag has no effect.
+
+The router runs once for the microbatch. Layers that could exceed their bank gather the input rows for a subset of experts, run their feed-forward network and scatter results back to the original token and rank positions. Each wave finishes before the next one can reuse a slot. The original weights and reduction order apply after the scatter. Single-token generation and batches that fit keep the ordinary path.
+
+The expert cache stays within `-lhc`. Larger prompt batches can require much larger compute buffers. An additional reusable workspace holds the gathered activations, projections and indices. The startup log reports its size. The row limit is the smaller of the total route count and the larger of 1024 and the token count. Lower `-ub` if activation memory is tight. A larger batch can displace useful generation experts, and wave synchronization adds overhead. GPU performance and model-level parity still need validation.
+
+Use one local Metal or CUDA device and one sequence. RAM store, split experts, multiple devices, RPC, evaluation callbacks, recurrent rollback, scaled expert weights and unsupported operations keep the ordinary limit. The common CLI disables streaming with LoRA. Applying an adapter to a streaming context returns an error. Recreate the context without the flag to use adapters. Rebuild API clients against the updated `llama_context_params` and initialize with `llama_context_default_params()`.
+
+For an offline comparison, supply an MCT1 trace of exactly one known prompt with complete, unpruned layer sweeps. For example, `python3 scripts/longhaul_trace_replay.py prompt.mct --prompt-tokens 512 --ubatch 512 --sizes-mib 512 1024`. MCT1 does not identify request boundaries. Exclude warmup, decode, looped owners and mixed requests. Replay counts cache fills and coalesced jobs from a cold start. These counts do not measure physical disk traffic or elapsed time.
 
 ## CUDA
 

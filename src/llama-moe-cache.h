@@ -219,6 +219,13 @@ struct llama_moe_cache_lru {
         int32_t slot;
     };
 
+    // A failed read can leave any of this batch's slots partially written.
+    void discard_fills(int32_t owner, const std::vector<fill> & pending) {
+        for (const auto & f : pending) {
+            drop(owner, f.expert);
+        }
+    }
+
     // give a slot to each expert selected by ids in layer il, at the clock of layer il
     // advance: move the clock of layer il by n_tokens (false for a later loop pass over the same experts)
     // returns false if the ids select more distinct experts than there are slots
@@ -275,6 +282,7 @@ struct llama_moe_cache_lru {
         // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
         // so consecutive experts often get consecutive slots and one upload
         std::sort(misses.begin(), misses.end());
+        fills.reserve(misses.size());
         for (int32_t e : misses) {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
@@ -338,6 +346,10 @@ public:
 
     // the largest ubatch whose selected experts always fit in the cache, INT64_MAX if any ubatch fits
     int64_t max_ubatch() const;
+    bool enable_streaming(uint32_t tokens, bool no_alloc);
+    bool streaming() const;
+    void set_stream_abort(ggml_abort_callback callback, void * data);
+    ggml_tensor * build_stream(ggml_context * ctx, int32_t il, ggml_tensor * input, ggml_tensor * selected) const;
 
     // the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     // the expert matmuls then read the cache with the slots in place of the expert ids

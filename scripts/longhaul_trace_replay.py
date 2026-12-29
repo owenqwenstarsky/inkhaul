@@ -79,7 +79,7 @@ def read_exact(f: BinaryIO, fmt: str) -> Tuple[Any, ...]:
     return struct.unpack(fmt, data)
 
 
-def read_trace(path: str) -> Tuple[TraceHeader, List[TraceRecord]]:
+def read_trace(path: str, strict: bool = False) -> Tuple[TraceHeader, List[TraceRecord]]:
     with open(path, "rb") as f:
         magic = f.read(4)
         if magic != b"MCT1":
@@ -111,11 +111,17 @@ def read_trace(path: str) -> Tuple[TraceHeader, List[TraceRecord]]:
         records: List[TraceRecord] = []
         while True:
             hdr = f.read(12)
+            if strict and hdr and len(hdr) != 12:
+                raise ValueError("partial route header")
             if not hdr or len(hdr) != 12:
                 break
             il, n_used, n_ids = struct.unpack("<iii", hdr)
+            if n_ids < 0:
+                raise ValueError("negative route count")
             raw_ids = f.read(4 * n_ids)
             if len(raw_ids) != 4 * n_ids:
+                if strict:
+                    raise ValueError("partial route record")
                 break
             ids = struct.unpack(f"<{n_ids}i", raw_ids)
             records.append(TraceRecord(layer=il, n_used=n_used, ids=ids))
@@ -317,7 +323,7 @@ class ClassLRUSim:
                     return s
         raise RuntimeError("no victim slot available")
 
-    def step(self, il: int, ids: Sequence[int], n_tokens: int) -> Tuple[int, List[Tuple[int, int]]]:
+    def step(self, il: int, ids: Sequence[int], n_tokens: int, advance: bool = True) -> Tuple[int, List[Tuple[int, int]]]:
         uniq = list(dict.fromkeys(ids))
         selected = set(uniq)
         if len(uniq) > self.n_slots:
@@ -360,7 +366,7 @@ class ClassLRUSim:
             self._move(s, self.EPHEMERAL_LIST if is_prefill else self._class_of(key))
             fills.append((e, s))
 
-        if not is_prefill:
+        if advance and not is_prefill:
             self.clock[il] += n_tokens
         return hits, fills
 
@@ -465,6 +471,67 @@ def report_cache_sim(
         )
 
 
+def replay_prompt(hdr: TraceHeader, records: Sequence[TraceRecord], slots: Sequence[int],
+                  tokens: int, batch: int, stream: bool) -> Dict[str, int]:
+    """The caller identifies a single complete prompt. MCT1 has no request boundaries."""
+    k = hdr.n_expert_used
+    groups = hdr.groups
+    if tokens <= 0 or batch <= 0 or k <= 0 or len(slots) != len(groups) or min(slots, default=0) < k:
+        raise ValueError("invalid prompt dimensions or insufficient slots")
+    indices = {il: i for i, g in enumerate(groups) for il in g.layers}
+    layers = sorted(indices)
+    if (len(layers) != sum(len(g.layers) for g in groups) or len({g.dev_id for g in groups}) != 1
+            or not layers or len(records) % len(layers) or layers[0] < 0 or layers[-1] >= hdr.n_layer):
+        raise ValueError("expected complete single-device layer sweeps")
+    routes: Dict[int, List[int]] = {il: [] for il in layers}
+    for i, rec in enumerate(records):
+        if (rec.layer != layers[i % len(layers)] or rec.n_used != k or len(rec.ids) % k or not rec.ids
+                or rec.n_tokens != records[i - i % len(layers)].n_tokens
+                or any(e < 0 or e >= groups[indices[rec.layer]].n_expert for e in rec.ids)):
+            raise ValueError("inconsistent routes, layer order or pruned outputs")
+        routes[rec.layer].extend(rec.ids)
+    if any(len(ids) != tokens*k for ids in routes.values()):
+        raise ValueError("trace must contain exactly the specified prompt")
+    if not stream:
+        for g, size in zip(groups, slots):
+            if size < g.n_expert:
+                batch = min(batch, size // k)
+    sims = [ClassLRUSim(hdr.n_layer, g.n_expert, size) for g, size in zip(groups, slots)]
+    staging = compute_staging_bytes(hdr)
+    stats = dict(assignments=0, waves=0, fills=0, bytes=0, jobs=0)
+    for start in range(0, tokens, batch):
+        t = min(batch, tokens - start)
+        for il in layers:
+            ig = indices[il]
+            sim, g = sims[ig], groups[ig]
+            ids = routes[il][start*k:(start+t)*k]
+            stats["assignments"] += len(ids)
+            waves: List[List[int]] = []
+            if min(t*k, g.n_expert) <= slots[ig]:
+                waves.append(ids)
+            else:
+                counts: Dict[int, int] = {}
+                for e in ids:
+                    counts[e] = counts.get(e, 0) + 1
+                rows = max(t, 1024)
+                used = 0
+                for e in sorted(counts, key=lambda x: ((il, x) not in sim.slot_of, x)):
+                    count = counts[e]
+                    if not waves or len(waves[-1]) == slots[ig] or used + count > rows:
+                        waves.append([])
+                        used = 0
+                    waves[-1].append(e)
+                    used += count
+                    stats["waves"] += (count - 1) // rows
+            for wi, wave in enumerate(waves):
+                _, fills = sim.step(il, wave, t, advance=wi == len(waves) - 1)
+                stats["waves"] += 1
+                stats["fills"] += len(fills)
+                stats["bytes"] += len(fills)*g.expert_total_bytes
+                stats["jobs"] += count_coalesced_jobs(fills, g.expert_sizes, staging)
+    return stats
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Replay LLAMA_MOE_CACHE_TRACE (MCT1) files offline.")
     parser.add_argument("trace", help="Path to MCT1 trace file")
@@ -489,9 +556,20 @@ def main() -> int:
         default=[1, 2, 4, 8, 16],
         help="Batch sizes for decode amortization curve (default: 1 2 4 8 16)",
     )
+    parser.add_argument("--prompt-tokens", type=int, help="Compare one isolated, complete prompt of this length")
+    parser.add_argument("--ubatch", type=int, default=512, help="Requested microbatch for prompt comparison")
     args = parser.parse_args()
 
-    hdr, records = read_trace(args.trace)
+    hdr, records = read_trace(args.trace, strict=args.prompt_tokens is not None)
+    if args.prompt_tokens is not None:
+        for mib in ([0] if args.group_slots else args.sizes_mib):
+            sizes = args.group_slots or compute_group_slots(hdr, mib << 20)
+            if not args.group_slots and sum(alloc_size(g, n) for g, n in zip(hdr.groups, sizes)) > mib << 20:
+                parser.error("budget below minimum cache size")
+            for mode in (False, True):
+                result = replay_prompt(hdr, records, sizes, args.prompt_tokens, args.ubatch, mode)
+                print(f"slots={sizes} stream={mode} {result}")  # noqa: NP100
+        return 0
     print(  # noqa: NP100
         f"Loaded trace: layers={hdr.n_layer}, n_expert_used={hdr.n_expert_used}, "
         f"groups={len(hdr.groups)}, records={len(records)}"

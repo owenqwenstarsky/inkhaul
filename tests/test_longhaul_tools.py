@@ -35,6 +35,21 @@ class TestLongHaulTraceReplay(unittest.TestCase):
         ]
         return replay.TraceHeader(n_layer=48, n_expert_used=10, groups=groups)
 
+    def test_streamed_prompt(self) -> None:
+        group = replay.TraceGroup(0, 5, [0, 1], 1, 1, 100, 100, 1, [10])
+        hdr = replay.TraceHeader(2, 2, [group])
+        records = [replay.TraceRecord(il, 2, ids) for ids in ((3, 1), (1, 4), (4, 3)) for il in range(2)]
+        base = replay.replay_prompt(hdr, records, [2], 3, 3, False)
+        streamed = replay.replay_prompt(hdr, records, [2], 3, 3, True)
+        self.assertEqual(base["assignments"], streamed["assignments"])
+        self.assertEqual(base["fills"], 12)
+        self.assertEqual(streamed, dict(assignments=12, waves=4, fills=6, bytes=60, jobs=6))
+        self.assertEqual(replay.replay_prompt(hdr, records, [5], 3, 3, False),
+                         replay.replay_prompt(hdr, records, [5], 3, 3, True))
+        for bad in (records[:-1], records[::-1], records + records):
+            with self.assertRaises(ValueError):
+                replay.replay_prompt(hdr, bad, [2], 3, 3, True)
+
     def test_compute_group_slots_matches_cpp_allocator(self) -> None:
         hdr = self._make_qwen38_header()
         budget_bytes = 21 * 1024 * 1024 * 1024

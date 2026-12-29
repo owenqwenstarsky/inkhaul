@@ -394,6 +394,12 @@ extern "C" {
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
 
+    // A synchronous, isolated scheduler operation. Its backend and userdata must outlive the graph.
+    typedef enum ggml_status (*ggml_backend_sched_executor)(ggml_backend_t backend, struct ggml_tensor * dst, void * userdata);
+    GGML_API struct ggml_tensor * ggml_backend_sched_custom_4d(
+            struct ggml_context * ctx, enum ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+            struct ggml_tensor ** args, int n_args, ggml_backend_t backend, ggml_backend_sched_executor execute, void * userdata);
+
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 

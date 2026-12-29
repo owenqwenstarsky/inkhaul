@@ -14,6 +14,21 @@
 #undef NDEBUG
 #include <cassert>
 
+static void test_stream_prefill() {
+    common_params params;
+    assert(!params.longhaul_stream_prefill);
+    assert(!llama_context_default_params().longhaul_stream_prefill);
+    char name[] = "test-arg-parser";
+    char model[] = "-m";
+    char path[] = "model_file.gguf";
+    char flag[] = "--longhaul-stream-prefill";
+    char * args[] = {name, model, path, flag, nullptr};
+    assert(common_params_parse(4, args, params, LLAMA_EXAMPLE_COMMON));
+    assert(common_context_params_to_llama(params).longhaul_stream_prefill);
+    params.lora_adapters.emplace_back();
+    assert(!common_context_params_to_llama(params).longhaul_stream_prefill);
+}
+
 static void test(void) {
     common_params params;
 
@@ -520,8 +535,12 @@ static void test(void) {
     printf("test-arg-parser: all tests OK\n\n");
 }
 
-int main(void) {
+int main(int argc, char ** argv) {
     try {
+        test_stream_prefill();
+        if (argc == 2 && std::string(argv[1]) == "--stream-only") {
+            return 0;
+        }
         test();
     } catch (std::exception & e) {
         fprintf(stderr, "test-arg-parser: exception: %s\n", e.what());
