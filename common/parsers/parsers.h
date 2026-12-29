@@ -39,6 +39,10 @@ std::string common_chat_template_generation_prompt_impl(
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
 
+bool is_deepseek_v4_1_template(const std::string & src);
+
+common_chat_params common_chat_params_init_deepseek_v4_1(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
+
 bool is_inkling_template(const std::string & src);
 
 common_chat_params common_chat_params_init_inkling(const common_chat_template & tmpl, const autoparser::generation_params & inputs);

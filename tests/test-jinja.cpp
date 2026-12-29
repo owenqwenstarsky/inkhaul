@@ -2916,6 +2916,17 @@ static void test_string_parts(testing & t) {
         }
     });
 
+    t.test("join keeps the input marks", [](testing & t) {
+        jinja::string res = render("{{ [val.a, '<tag>' ~ val.b ~ '</tag>', 1] | join('-') }}",
+                                   json{{"val", json{{"a", "A"}, {"b", "B"}}}});
+
+        if (t.assert_true("4 parts", res.parts.size() == 4)) {
+            t.assert_true("part 0 is input",             res.parts[0].val == "A" && res.parts[0].is_input);
+            t.assert_true("part 1 is from the template", res.parts[1].val == "-<tag>" && !res.parts[1].is_input);
+            t.assert_true("part 2 is input",             res.parts[2].val == "B" && res.parts[2].is_input);
+            t.assert_true("part 3 is from the template", res.parts[3].val == "</tag>-1" && !res.parts[3].is_input);
+        }
+    });
 }
 
 static void test_template_error(testing & t, const std::string & name, const std::string & tmpl, const std::string & expect) {

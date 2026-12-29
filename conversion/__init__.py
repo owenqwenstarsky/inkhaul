@@ -20,6 +20,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "BailingMoeV3VLForConditionalGeneration": "bailingmoe3",
     "DSparkDraftModel": "dspark",
     "DSparkSpeculator": "dspark",
+    "DeepseekV41ForCausalLM": "deepseek41",
     "FlintForCausalLM": "flint",
     "Glm5NextForConditionalGeneration": "glm",
     "Inkling2ForCausalLM": "inkling2",
@@ -44,6 +45,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
 
 
 MMPROJ_MODEL_MAP: dict[str, str] = {
+    "DeepseekV41ForCausalLM": "deepseek41",
     "Inkling2ForConditionalGeneration": "inkling2",
     "Inkling2LoopForConditionalGeneration": "inkling2",
     "Qwen3_5ForConditionalGeneration": "qwen3vl",

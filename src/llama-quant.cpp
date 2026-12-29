@@ -328,6 +328,14 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("indexer_compressor_ape.weight") == std::string::npos;
     }
 
+    // deepseek41: the mHC mix, the indexer (it picks the attended rows), the compressor and the elementwise Engram gate stay exact
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        quantize &= name.find("hc_")                == std::string::npos;
+        quantize &= name.find("indexer.")           == std::string::npos;
+        quantize &= name.find("attn_compressor_")   == std::string::npos;
+        quantize &= name.find("engram_gate.weight") == std::string::npos;
+    }
+
     // inkling2v: do not quantize the position and patch embeddings
     quantize &= name.find(".position_embd") == std::string::npos;
     quantize &= name.find(".patch_embd")    == std::string::npos;

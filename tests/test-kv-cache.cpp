@@ -32,8 +32,8 @@ int main() {
             }
         }, &errors);
 
-        // the DSpark drafter and qwen4exp (QSA reads the cache directly) have no FP8 cache
-        for (llm_arch arch : { LLM_ARCH_DFLASH, LLM_ARCH_QWEN4EXP }) {
+        // the DSpark drafter, qwen4exp and deepseek41 (their indexers read the cache directly) have no FP8 cache
+        for (llm_arch arch : { LLM_ARCH_DFLASH, LLM_ARCH_QWEN4EXP, LLM_ARCH_DEEPSEEK41 }) {
             std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
             init_model(*model, 1);
 

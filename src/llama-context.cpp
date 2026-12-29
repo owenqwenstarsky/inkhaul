@@ -290,7 +290,7 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = hparams.dsv4_hc_mult > 0;
     cparams.fused_top_k_mask   = true;
-    // the qwen4exp, glm5-next and hy_v4_flash indexers only, the Kolibri indexer calls ggml_top_k_mask directly
+    // the qwen4exp, glm5-next, hy_v4_flash and deepseek41 indexers only, the Kolibri indexer calls ggml_top_k_mask directly
     cparams.auto_ftkm          = hparams.indexer_top_k > 0 && hparams.indexer_head_size > 0;
 
     // initialized later
@@ -567,9 +567,11 @@ llama_context::llama_context(
         sched_reserve();
 
         if (!cparams.flash_attn) {
+            // K-only caches: the K rows are also used as V
+            const bool k_only = model.hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK41;
             const bool has_quant_v =
                 ggml_is_quantized(params.type_v) || ggml_is_quantized(type_v_swa) ||
-                (model.hparams.is_mla() && (ggml_is_quantized(params.type_k) || ggml_is_quantized(type_k_swa)));
+                (k_only && (ggml_is_quantized(params.type_k) || ggml_is_quantized(type_k_swa)));
             if (has_quant_v) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
@@ -4225,7 +4227,8 @@ llama_context * llama_init_from_model(
         params.type_k     == GGML_TYPE_F8_E4M3 || params.type_v     == GGML_TYPE_F8_E4M3 ||
         params.type_k_swa == GGML_TYPE_F8_E4M3 || params.type_v_swa == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
-    if (fp8_cache && (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_QWEN4EXP || model->arch == LLM_ARCH_GLM5_NEXT)) {
+    if (fp8_cache && (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_QWEN4EXP || model->arch == LLM_ARCH_GLM5_NEXT ||
+                model->arch == LLM_ARCH_DEEPSEEK41)) {
         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
         return nullptr;
     }
@@ -4265,9 +4268,11 @@ llama_context * llama_init_from_model(
         }
     }
 
+    // K-only caches: the K rows are also used as V
+    const bool k_only = model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK41;
     const bool has_quant_v =
         ggml_is_quantized(params.type_v) || ggml_is_quantized(params.type_v_swa) ||
-        (model->hparams.is_mla() && (ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_k_swa)));
+        (k_only && (ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_k_swa)));
 
     if (has_quant_v && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {

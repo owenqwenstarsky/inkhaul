@@ -6,6 +6,7 @@
 #include "test-util.h"
 
 #include "common.h"
+#include "../../src/llama-ext.h" // llama_arch_from_string
 
 
 #include <algorithm>
@@ -370,9 +371,15 @@ struct case_rollback_bound : ctx_test {
             return case_result::skip("n_rs_seq is disabled");
         }
 
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+
+        // the deepseek41 cache rebuilds snapshot d from the state before the ubatch, so d <= n is exact
+        // the recurrent memory gets snapshots 0..n-1 from ggml_ssm_scan, only for n <= n_rs_seq + 1
+        const bool from_ubatch_start = llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41;
+
         for (const uint32_t n : { 1u, 2u, n_rs_seq + 1, n_rs_seq + 2 }) {
-            // the recurrent memory gets snapshots 0..n-1 from ggml_ssm_scan, only for n <= n_rs_seq + 1
-            const uint32_t r_max = n <= n_rs_seq + 1 ? n - 1 : 0;
+            const uint32_t r_max = from_ubatch_start ? std::min(n, n_rs_seq) : (n <= n_rs_seq + 1 ? n - 1 : 0);
 
             ctx = make_ctx();
             if (!ctx) {

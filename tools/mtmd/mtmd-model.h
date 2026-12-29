@@ -213,6 +213,10 @@ struct mtmd_model {
     ggml_tensor * mm_pre_norm_w = nullptr;
     ggml_tensor * image_newline = nullptr;
 
+    // deepseek41v
+    ggml_tensor * token_embd_img_start = nullptr;
+    ggml_tensor * token_embd_img_end = nullptr;
+
     // this should be equal to the embedding dimension of the text model
     int n_mmproj_embd() const;
 
