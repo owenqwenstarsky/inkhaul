@@ -516,13 +516,24 @@ struct messages_inp_normalizer {
     }
 };
 
-static json render_message_to_json(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
+// media_as_parts: keep the media markers as text parts of their own, for templates that join the parts themselves
+static json render_message_to_json(const std::vector<common_chat_msg> & msgs, const jinja::caps & c, bool media_as_parts = false) {
     if (!c.supports_string_content && !c.supports_typed_content) {
         LOG_WRN("%s: Neither string content nor typed content is supported by the template. This is unexpected and may lead to issues.\n", __func__);
     }
 
     json messages = json::array();
     for (const auto & msg : msgs) {
+        if (media_as_parts && msg.contains_media()) {
+            common_chat_msg typed = msg;
+            for (auto & part : typed.content_parts) {
+                if (part.type == "media_marker") {
+                    part.type = "text";
+                }
+            }
+            messages.push_back(typed.to_json_oaicompat(/* concat_typed_text= */ false));
+            continue;
+        }
         messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
     }
     return messages_inp_normalizer(c).normalize(messages);
@@ -1054,6 +1065,12 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
         return common_chat_params_init_ling3;
     }
 
+    // DeepSeek V4.1
+    if (is_deepseek_v4_1_template(src)) {
+        LOG_DBG("Using specialized template: DeepSeek V4.1\n");
+        return common_chat_params_init_deepseek_v4_1;
+    }
+
     // Inkling 1 and 2
     if (is_inkling_template(src)) {
         LOG_DBG("Using specialized template: Inkling\n");
@@ -1122,7 +1139,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
     const auto & src             = tmpl.source();
     const auto & caps            = tmpl.original_caps();
-    params.messages              = render_message_to_json(inputs.messages, tmpl.original_caps());
+    // DeepSeek V4.1 puts a blank line between the parts of a message, images included
+    const bool media_as_parts    = tmpl.params_init == common_chat_params_init_deepseek_v4_1;
+    params.messages              = render_message_to_json(inputs.messages, tmpl.original_caps(), media_as_parts);
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;

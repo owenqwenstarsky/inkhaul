@@ -913,6 +913,11 @@ struct mtmd_context {
                     img_end = "<\uff5chy_image\u2581end:opensource\uff5c>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_DEEPSEEK41V:
+                {
+                    // the start, newline and end markers are embeddings written by the encoder, not vocab tokens
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_deepseek41v>(models.v.get());
+                } break;
             default:
                 throw std::runtime_error(mtmd_format("%s: unexpected vision projector type %d\n", __func__, proj));
         }

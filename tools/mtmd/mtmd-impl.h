@@ -56,6 +56,7 @@
 #define KEY_SPATIAL_MERGE_SIZE      "clip.vision.spatial_merge_size"
 #define KEY_IMAGE_MIN_PIXELS        "clip.vision.image_min_pixels"
 #define KEY_IMAGE_MAX_PIXELS        "clip.vision.image_max_pixels"
+#define KEY_PROJ_SCALE_FACTOR       "clip.vision.projector.scale_factor"
 
 // audio-specific
 #define KEY_AUDIO_PROJ_TYPE        "clip.audio.projector_type" // for models with mixed modalities
@@ -91,6 +92,8 @@
 #define TN_LN_POST         "%s.post_ln.%s"
 #define TN_LLAVA_PROJ      "mm.%d.%s"
 #define TN_IMAGE_NEWLINE   "v.image_newline"
+#define TN_TOK_IMG_START   "v.token_embd.img_start"
+#define TN_TOK_IMG_END     "v.token_embd.img_end"
 #define TN_MM_PRE_NORM     "mm.pre_norm.%s"
 #define TN_DEEPSTACK_NORM  "v.deepstack.%d.norm.%s"     // qwen3vl deepstack
 #define TN_DEEPSTACK_FC1   "v.deepstack.%d.fc1.%s"      // qwen3vl deepstack
@@ -103,6 +106,7 @@ enum projector_type {
     PROJECTOR_TYPE_INKLING2V,
     PROJECTOR_TYPE_QWEN3VL,
     PROJECTOR_TYPE_HY_V4_FLASH,
+    PROJECTOR_TYPE_DEEPSEEK41V,
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -110,6 +114,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_INKLING2V,         "inkling2v"},
     { PROJECTOR_TYPE_QWEN3VL,           "qwen3vl_merger"},
     { PROJECTOR_TYPE_HY_V4_FLASH,       "hy_v4_flash"},
+    { PROJECTOR_TYPE_DEEPSEEK41V,       "deepseek41v"},
 };
 
 static projector_type projector_type_from_string(const std::string & str) {
@@ -119,6 +124,11 @@ static projector_type projector_type_from_string(const std::string & str) {
         }
     }
     return PROJECTOR_TYPE_UNKNOWN;
+}
+
+// deepseek41v: [START] ([IMAGE]*n_llm_w [NEWLINE])*n_llm_h [END]
+static inline int dsv41_n_block_tokens(int n_llm_w, int n_llm_h) {
+    return n_llm_h * (n_llm_w + 1) + 2;
 }
 
 struct mtmd_image_size {

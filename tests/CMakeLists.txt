@@ -289,6 +289,12 @@ llama_test_cmd(python3
     ARGS -m unittest discover -s tests -p test_conversion_bailingmoe2.py -v
 )
 llama_test_cmd(python3
+    NAME test-conversion-deepseek41
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_conversion_deepseek41.py -v
+)
+llama_test_cmd(python3
     NAME test-kv-cache-scales
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}

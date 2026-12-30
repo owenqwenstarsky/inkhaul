@@ -294,6 +294,25 @@ struct mtmd_model_loader {
                         }
                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
                     } break;
+                case PROJECTOR_TYPE_DEEPSEEK41V:
+                    {
+                        // ref: inference/image_processor.py in the HF repo
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                        hparams.rope_theta = 10000.0f;
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
+                        if (hparams.n_merge <= 0 || hparams.n_merge > 16) {
+                            throw std::runtime_error(mtmd_format("%s: projector scale_factor (%d) must be in range [1, 16]\n", __func__, hparams.n_merge));
+                        }
+                        // the limit is on the whole token block, the smallest block has 4 tokens
+                        hparams.set_limit_image_tokens(1, 1024);
+                        hparams.image_max_pixels = std::max(hparams.image_max_pixels,
+                                4 * hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge);
+                        if (hparams.custom_image_min_tokens <= 0) {
+                            get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        }
+                        hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
+                        hparams.set_warmup_n_tokens(16*16); // avoid OOM on warmup
+                    } break;
                 default:
                     throw std::runtime_error(mtmd_format("%s: unknown vision projector type %s\n", __func__, proj_type.c_str()));
             }
@@ -527,6 +546,41 @@ struct mtmd_model_loader {
                     model.mm_0_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "bias"));
                     model.mm_1_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_1_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"));
+                } break;
+            case PROJECTOR_TYPE_DEEPSEEK41V:
+                {
+                    // these come from the generic path above, where they are optional
+                    if (!model.patch_bias || !model.post_ln_w || model.position_embeddings || model.class_embedding) {
+                        throw std::runtime_error(mtmd_format("%s: missing patch_embd.bias or post_ln, or unexpected position_embd or class_embd\n", __func__));
+                    }
+                    // the fused qkv is split at n_embd, the 2D RoPE sections are d_head/4 each
+                    if (hparams.n_head <= 0 || hparams.n_embd % (hparams.n_head * 4) != 0 ||
+                            (hparams.n_embd_head != 0 && hparams.n_embd_head * hparams.n_head != hparams.n_embd)) {
+                        throw std::runtime_error(mtmd_format("%s: n_embd (%d) must be n_head (%d) x head_dim, with head_dim a multiple of 4\n", __func__, hparams.n_embd, hparams.n_head));
+                    }
+                    for (const auto & layer : model.layers) {
+                        if (!layer.qkv_w || !layer.qkv_b || !layer.ln_1_w || !layer.ln_2_w || !layer.ff_gate_w) {
+                            throw std::runtime_error(mtmd_format("%s: missing fused attn_qkv, ln1, ln2 or ffn_gate\n", __func__));
+                        }
+                    }
+                    model.mm_1_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_1_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 1, "bias"));
+                    model.mm_2_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_2_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"));
+                    if (model.mm_1_w->ne[0] != (int64_t) hparams.n_embd * hparams.n_merge * hparams.n_merge) {
+                        throw std::runtime_error(mtmd_format("%s: mm.1.weight has %" PRId64 " inputs, expected n_embd (%d) x scale_factor (%d) squared\n",
+                                __func__, model.mm_1_w->ne[0], hparams.n_embd, hparams.n_merge));
+                    }
+                    // written into the token block by the encoder
+                    model.token_embd_img_start = get_tensor(TN_TOK_IMG_START);
+                    model.token_embd_img_end   = get_tensor(TN_TOK_IMG_END);
+                    model.image_newline        = get_tensor(TN_IMAGE_NEWLINE);
+                    for (const ggml_tensor * cur : { model.token_embd_img_start, model.token_embd_img_end, model.image_newline }) {
+                        if (ggml_nelements(cur) != model.mm_2_w->ne[1]) {
+                            throw std::runtime_error(mtmd_format("%s: %s has %" PRId64 " elements, expected %" PRId64 "\n",
+                                    __func__, cur->name, ggml_nelements(cur), model.mm_2_w->ne[1]));
+                        }
+                    }
                 } break;
             default:
                 GGML_ASSERT(false && "unknown projector type");
@@ -786,6 +840,14 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 const int oh = (img->ny() / patch_size) / params.n_merge;
                 n_patches = (ow + 1) * oh;
             } break;
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            {
+                // the patch grid is padded to a multiple of n_merge
+                const int out_patch_size = patch_size * params.n_merge;
+                const int n_llm_w = MTMD_ALIGN(img->nx(), out_patch_size) / out_patch_size;
+                const int n_llm_h = MTMD_ALIGN(img->ny(), out_patch_size) / out_patch_size;
+                n_patches = dsv41_n_block_tokens(n_llm_w, n_llm_h);
+            } break;
         default:
             GGML_ABORT("unsupported projector type");
     }
@@ -804,6 +866,8 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_1_b->ne[0] * (1 + n_deepstack_layers);
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return mm_1_w->ne[3];
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            return mm_2_w->ne[1];
         default:
             GGML_ABORT("Unknown projector type");
     }

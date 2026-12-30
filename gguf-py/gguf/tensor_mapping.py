@@ -36,6 +36,7 @@ class TensorNameMap:
             "embed_tokens",                              # qwen3-embedding
             "model.embed",                               # talkie
             "embedding",                                 # metis16
+            "embed",                                                       # deepseek41
         ),
 
         # Normalization of token embeddings
@@ -70,6 +71,7 @@ class TensorNameMap:
             "head.decoder",              # modern-bert
             "embedding_projection",      # embeddinggemma2
             "model.unembed",             # inkling2
+            "head",                                                        # deepseek41
         ),
         # Output norm
         MODEL_TENSOR.OUTPUT_NORM: (
@@ -182,6 +184,7 @@ class TensorNameMap:
             "head.layers.{bid}.norm1",  # laya
             "model.layers.{bid}.attn_norm",                         # inkling2
             "model.layers.{bid}.pre_attention_norm",                # domynedge
+            "layers.{bid}.attn_norm",                                      # deepseek41
         ),
 
         # Attention query-key-value
@@ -318,6 +321,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.sinks", # openai-moe
             "model.layers.{bid}.self_attn.attention_sink_bias", # mimov2
             "model.layers.{bid}.self_attn.learnable_sink_param", # hy-v4
+            "layers.{bid}.attn.attn_sink",                                 # deepseek41
         ),
 
         MODEL_TENSOR.ATTN_GATE: (
@@ -490,6 +494,7 @@ class TensorNameMap:
             "layers.{bid}.mlp_norm",                                         # modern-bert
             "head.layers.{bid}.norm2",  # laya
             "model.layers.{bid}.mlp_norm",                                   # inkling2
+            "layers.{bid}.ffn_norm",                                       # deepseek41
         ),
 
         MODEL_TENSOR.FFN_POST_NORM: (
@@ -524,6 +529,7 @@ class TensorNameMap:
             "model.layers.{bid}.moe.gate",                      # step3.5
             "model.layers.{bid}.router.proj",                   # gemma4
             "layers.{bid}.moe.expert_router",                   # metis16
+            "layers.{bid}.ffn.gate",                                       # deepseek41
         ),
 
         MODEL_TENSOR.FFN_GATE_INP_SHEXP: (
@@ -545,6 +551,7 @@ class TensorNameMap:
             "model.layers.{bid}.block_sparse_moe.gate.e_score_correction",  # kimi
             "model.layers.{bid}.moe.router_bias",                           # step3.5 expert selection bias
             "model.layers.{bid}.mlp.experts.e_score_correction",       # laguna
+            "layers.{bid}.ffn.gate.expert_bias",                           # deepseek41
         ),
 
         # Feed-forward up
@@ -609,6 +616,7 @@ class TensorNameMap:
         MODEL_TENSOR.FFN_UP_SHEXP: (
             "model.layers.{bid}.mlp.shared_experts.up_proj",  # deepseek deepseek2
             "model.layers.{bid}.mlp.shared_expert.up_proj",   # qwen2moe
+            "layers.{bid}.ffn.shared_experts.w3",                          # deepseek41
         ),
         # Feed-forward gate
         MODEL_TENSOR.FFN_GATE: (
@@ -646,6 +654,7 @@ class TensorNameMap:
         MODEL_TENSOR.FFN_GATE_SHEXP: (
             "model.layers.{bid}.mlp.shared_experts.gate_proj",  # deepseek deepseek2
             "model.layers.{bid}.mlp.shared_expert.gate_proj",   # qwen2moe
+            "layers.{bid}.ffn.shared_experts.w1",                          # deepseek41
         ),
         MODEL_TENSOR.FFN_GATE_UP_EXP: (
             "model.layers.{bid}.mlp.experts.gate_up_proj",
@@ -723,6 +732,7 @@ class TensorNameMap:
         MODEL_TENSOR.FFN_DOWN_SHEXP: (
             "model.layers.{bid}.mlp.shared_experts.down_proj",  # deepseek deepseek2
             "model.layers.{bid}.mlp.shared_expert.down_proj",   # qwen2moe
+            "layers.{bid}.ffn.shared_experts.w2",                          # deepseek41
         ),
         MODEL_TENSOR.ATTN_Q_NORM: (
             "encoder.layers.{bid}.self_attention.q_layernorm",
@@ -846,32 +856,41 @@ class TensorNameMap:
         # glm5-next mHC, the checkpoint names carry no .weight suffix
         MODEL_TENSOR.HC_ATTN_FN: (
             "model.layers.{bid}.hc_attn_fn",
+            "layers.{bid}.hc_attn_fn",                                     # deepseek41
         ),
         MODEL_TENSOR.HC_ATTN_BASE: (
             "model.layers.{bid}.hc_attn_base",
+            "layers.{bid}.hc_attn_base",                                   # deepseek41
         ),
         MODEL_TENSOR.HC_ATTN_SCALE: (
             "model.layers.{bid}.hc_attn_scale",
+            "layers.{bid}.hc_attn_scale",                                  # deepseek41
         ),
         MODEL_TENSOR.HC_FFN_FN: (
             "model.layers.{bid}.hc_ffn_fn",
+            "layers.{bid}.hc_ffn_fn",                                      # deepseek41
         ),
         MODEL_TENSOR.HC_FFN_BASE: (
             "model.layers.{bid}.hc_ffn_base",
+            "layers.{bid}.hc_ffn_base",                                    # deepseek41
         ),
         MODEL_TENSOR.HC_FFN_SCALE: (
             "model.layers.{bid}.hc_ffn_scale",
+            "layers.{bid}.hc_ffn_scale",                                   # deepseek41
         ),
 
         # glm5-next k-pool indexer, INDEXER_K_NORM is with the qwen4exp indexer below
         MODEL_TENSOR.INDEXER_PROJ: (
             "model.layers.{bid}.self_attn.indexer.weights_proj",
+            "layers.{bid}.attn.indexer.weights_proj",                      # deepseek41
         ),
         MODEL_TENSOR.INDEXER_ATTN_K: (
             "model.layers.{bid}.self_attn.indexer.wk",
+            "layers.{bid}.attn.indexer.wk",                                # deepseek41
         ),
         MODEL_TENSOR.INDEXER_ATTN_Q_B: (
             "model.layers.{bid}.self_attn.indexer.wq_b",
+            "layers.{bid}.attn.indexer.wq_b",                              # deepseek41
         ),
         MODEL_TENSOR.INDEXER_KPOOL_GATE: (
             "model.layers.{bid}.self_attn.indexer.index_kpool_compress_gate",
@@ -883,11 +902,13 @@ class TensorNameMap:
         MODEL_TENSOR.ATTN_Q_A: (
             "model.layers.{bid}.attention.q_a_proj",  # bailingmoe3 (Ling-3.0-tiny)
             "model.layers.{bid}.self_attn.q_a_proj",  # glm5-next
+            "layers.{bid}.attn.wq_a",                                      # deepseek41
         ),
 
         MODEL_TENSOR.ATTN_Q_B: (
             "model.layers.{bid}.attention.q_b_proj",  # bailingmoe3 (Ling-3.0-tiny)
             "model.layers.{bid}.self_attn.q_b_proj",  # glm5-next
+            "layers.{bid}.attn.wq_b",                                      # deepseek41
         ),
 
         MODEL_TENSOR.ATTN_KV_A_MQA: (
@@ -906,11 +927,13 @@ class TensorNameMap:
         MODEL_TENSOR.ATTN_Q_A_NORM: (
             "model.layers.{bid}.attention.q_a_layernorm", # bailingmoe3 (Ling-3.0-tiny)
             "model.layers.{bid}.self_attn.q_a_layernorm", # glm5-next
+            "layers.{bid}.attn.q_norm",                                    # deepseek41
         ),
 
         MODEL_TENSOR.ATTN_KV_A_NORM: (
             "model.layers.{bid}.attention.kv_a_layernorm", # bailingmoe3
             "model.layers.{bid}.self_attn.kv_a_layernorm", # glm5-next
+            "layers.{bid}.attn.kv_norm",                                   # deepseek41
         ),
 
         # NextN/MTP tensors
@@ -959,6 +982,7 @@ class TensorNameMap:
         MODEL_TENSOR.INDEXER_K_NORM: (
             "model.layers.{bid}.self_attn.indexer.k_layernorm", # qwen4exp
             "model.layers.{bid}.self_attn.indexer.k_norm",      # glm5-next
+            "layers.{bid}.attn.indexer.k_norm",                            # deepseek41
         ),
 
         # qwen4exp n-gram embedding
@@ -993,6 +1017,43 @@ class TensorNameMap:
             "model.layers.{bid}.shared_head.norm",
         ),
         ############################################################################
+        # deepseek41
+        MODEL_TENSOR.ATTN_KV: (
+            "layers.{bid}.attn.wkv",
+        ),
+
+        MODEL_TENSOR.ATTN_OUT_A: (
+            "layers.{bid}.attn.wo_a",
+        ),
+
+        MODEL_TENSOR.ATTN_OUT_B: (
+            "layers.{bid}.attn.wo_b",
+        ),
+
+        MODEL_TENSOR.ATTN_COMPRESSOR_WKV: (
+            "layers.{bid}.attn.compressor.wkv",
+        ),
+
+        MODEL_TENSOR.ATTN_COMPRESSOR_WGATE: (
+            "layers.{bid}.attn.compressor.wgate",
+        ),
+
+        MODEL_TENSOR.ATTN_COMPRESSOR_NORM: (
+            "layers.{bid}.attn.compressor.norm",
+        ),
+
+        MODEL_TENSOR.FFN_EXP_PROBS_B_VL: (
+            "layers.{bid}.ffn.gate.expert_bias_vl",
+        ),
+
+        MODEL_TENSOR.ENGRAM_KV: (
+            "layers.{bid}.engram.wkv",
+        ),
+
+        MODEL_TENSOR.ENGRAM_GATE: (
+            "layers.{bid}.engram.gate",
+        ),
+
         # TODO: these do not belong to block_mappings_cfg - move them to mappings_cfg
         MODEL_TENSOR.ENC_OUTPUT_NORM: (
             "encoder.final_layer_norm", # t5
@@ -1185,7 +1246,20 @@ class TensorNameMap:
             "model.visual.backbone.layers.{bid}.self_attn.v_proj", # inkling2
         ),
 
+        MODEL_TENSOR.V_IMAGE_NEWLINE: (
+            "image_newline", # deepseek41v
+        ),
+
+        MODEL_TENSOR.V_TOK_EMBD_IMG_START: (
+            "image_start", # deepseek41v
+        ),
+
+        MODEL_TENSOR.V_TOK_EMBD_IMG_END: (
+            "image_end", # deepseek41v
+        ),
+
         MODEL_TENSOR.V_ENC_ATTN_QKV: (
+            "vision.blocks.{bid}.attn.wqkv", # deepseek4v
             "visual.blocks.{bid}.attn.qkv", # qwen3vl
         ),
 

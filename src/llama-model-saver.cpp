@@ -277,28 +277,54 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL,      hparams.indexer_kpool_select_tail);
         add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,                 hparams.dsv4_hc_eps);
         add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE,               hparams.hc_magnitude);
+    }
+    const bool deepseek41 = model->arch == LLM_ARCH_DEEPSEEK41;
+    if (deepseek41) {
+        add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,             hparams.dsv4_o_group_count);
+        add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,               hparams.dsv4_o_lora_rank);
+        add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,        hparams.dsv4_compress_rope_base);
+        add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,                std::vector<uint32_t>(
+                hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_all));
 
-        // the Engram group only means anything whole: write all of it or none
-        if (hparams.ple_n_heads > 0) {
-            std::vector<uint32_t> ple_layers;
-            for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
-                if (hparams.is_ple_impl[il]) {
-                    ple_layers.push_back(il);
-                }
+        std::vector<uint32_t> kv_src;
+        std::vector<uint32_t> idx_src;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (hparams.dsv41_kv_src[il] == (int32_t) il) {
+                kv_src.push_back(il);
             }
-            const size_t n_cols = (size_t) hparams.ple_n_modules*hparams.ple_n_heads;
-            add_kv(LLM_KV_PLE_LAYERS,                 ple_layers);
-            add_kv(LLM_KV_PLE_NGRAM_SIZE,             hparams.ple_ngram_size);
-            add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.ple_heads_per_ngram);
-            add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
-            add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,      model->engram_multipliers);
-            add_kv(LLM_KV_PLE_HEAD_OFFSETS,           std::vector<uint64_t>(
-                    hparams.ple_head_offsets.begin(),     hparams.ple_head_offsets.begin()     + n_cols));
-            add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       std::vector<uint64_t>(
-                    hparams.ple_head_vocab_sizes.begin(), hparams.ple_head_vocab_sizes.begin() + n_cols));
-            add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID,        hparams.engram_pad_id);
-            add_kv(LLM_KV_ENGRAM_TOKEN_MAP,           model->engram_token_map);
+            if (hparams.dsv41_topk_src[il] == (int32_t) il) {
+                idx_src.push_back(il);
+            }
         }
+        add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,               kv_src);
+        add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,          idx_src);
+        if (hparams.dsv41_cand_src >= 0) {
+            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, hparams.dsv41_cand_src);
+            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.indexer_cand_top_k_blocks);
+            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.indexer_cand_block_size);
+        }
+    }
+    // the Engram group only means anything whole: write all of it or none
+    const bool engram = hy_v4_flash || deepseek41;
+    if (engram && hparams.ple_n_heads > 0) {
+        std::vector<uint32_t> ple_layers;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (hparams.is_ple_impl[il]) {
+                ple_layers.push_back(il);
+            }
+        }
+        const size_t n_cols = (size_t) hparams.ple_n_modules*hparams.ple_n_heads;
+        add_kv(LLM_KV_PLE_LAYERS,                 ple_layers);
+        add_kv(LLM_KV_PLE_NGRAM_SIZE,             hparams.ple_ngram_size);
+        add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.ple_heads_per_ngram);
+        add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
+        add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,      model->engram_multipliers);
+        add_kv(LLM_KV_PLE_HEAD_OFFSETS,           std::vector<uint64_t>(
+                hparams.ple_head_offsets.begin(),     hparams.ple_head_offsets.begin()     + n_cols));
+        add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       std::vector<uint64_t>(
+                hparams.ple_head_vocab_sizes.begin(), hparams.ple_head_vocab_sizes.begin() + n_cols));
+        add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID,        hparams.engram_pad_id);
+        add_kv(LLM_KV_ENGRAM_TOKEN_MAP,           model->engram_token_map);
     }
     add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS,        hparams.is_recr_impl, true);
     if (hparams.indexer_head_size > 0) {
@@ -316,7 +342,7 @@ void llama_model_saver::add_kv_from_model() {
     }
     if (hparams.dsv4_hc_mult > 0) {
         add_kv(LLM_KV_HYPER_CONNECTION_COUNT,        hparams.dsv4_hc_mult);
-        if (glm5_next) {
+        if (glm5_next || deepseek41) {
             add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
             add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
         } else if (!hy_v4_flash) {
@@ -326,8 +352,8 @@ void llama_model_saver::add_kv_from_model() {
             add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,     hparams.hc_low_rank);
         }
     }
-    // the PLE group only means anything whole: write all of it or none (hy_v4_flash writes its Engram group above)
-    if (hparams.ple_n_heads > 0 && !hy_v4_flash) {
+    // the PLE group only means anything whole: write all of it or none (the Engram group is written above)
+    if (hparams.ple_n_heads > 0 && !engram) {
         std::vector<uint32_t> ple_layers;
         for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
             if (hparams.is_ple_impl[il]) {
