@@ -490,7 +490,7 @@ def replay_prompt(hdr: TraceHeader, records: Sequence[TraceRecord], slots: Seque
                 or any(e < 0 or e >= groups[indices[rec.layer]].n_expert for e in rec.ids)):
             raise ValueError("inconsistent routes, layer order or pruned outputs")
         routes[rec.layer].extend(rec.ids)
-    if any(len(ids) != tokens*k for ids in routes.values()):
+    if any(len(ids) != tokens * k for ids in routes.values()):
         raise ValueError("trace must contain exactly the specified prompt")
     if not stream:
         for g, size in zip(groups, slots):
@@ -504,10 +504,10 @@ def replay_prompt(hdr: TraceHeader, records: Sequence[TraceRecord], slots: Seque
         for il in layers:
             ig = indices[il]
             sim, g = sims[ig], groups[ig]
-            ids = routes[il][start*k:(start+t)*k]
+            ids = routes[il][start * k:(start + t) * k]
             stats["assignments"] += len(ids)
             waves: List[List[int]] = []
-            if min(t*k, g.n_expert) <= slots[ig]:
+            if min(t * k, g.n_expert) <= slots[ig]:
                 waves.append(ids)
             else:
                 counts: Dict[int, int] = {}
@@ -527,7 +527,7 @@ def replay_prompt(hdr: TraceHeader, records: Sequence[TraceRecord], slots: Seque
                 _, fills = sim.step(il, wave, t, advance=wi == len(waves) - 1)
                 stats["waves"] += 1
                 stats["fills"] += len(fills)
-                stats["bytes"] += len(fills)*g.expert_total_bytes
+                stats["bytes"] += len(fills) * g.expert_total_bytes
                 stats["jobs"] += count_coalesced_jobs(fills, g.expert_sizes, staging)
     return stats
 
