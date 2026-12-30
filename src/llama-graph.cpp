@@ -2079,7 +2079,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts on disk are read from the LongHaul cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    ggml_tensor * streamed = moe_cache ? moe_cache->build_stream(ctx0, il, cur, selected_experts) : nullptr;
+    const llama_moe_cache_lookup cache = moe_cache == nullptr || streamed ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -2275,7 +2276,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (cache.parts.size() <= 1) {
         const llama_moe_cache_part part = cache.parts.empty() ? llama_moe_cache_part{} : cache.parts[0];
-        ggml_tensor * experts = build_experts(cur, selected_experts, part.slots, part.dev);
+        ggml_tensor * experts = streamed ? streamed : build_experts(cur, selected_experts, part.slots, part.dev);
 
         if (down_exps_b) {
             experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

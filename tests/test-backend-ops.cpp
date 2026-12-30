@@ -13066,6 +13066,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // LongHaul compact waves, one slot per gathered row and a partial final wave
+    for (int rows : { 1, 31, 32, 129 }) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 64, rows));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 9, 1, false, 64, rows, 256));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 9, 1, false, 64, rows, 256));
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, {256, 256, 1, 1}, {1, 1}, rows));
+    }
+
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.

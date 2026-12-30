@@ -3083,6 +3083,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
     add_opt(common_arg(
+        {"--longhaul-stream-prefill"},
+        "LongHaul: stream prompt experts in bounded waves on one GPU (experimental, default: off)",
+        [](common_params & params) {
+            params.longhaul_stream_prefill = true;
+        }
+    ).set_env("LLAMA_ARG_LONGHAUL_STREAM_PREFILL"));
+    add_opt(common_arg(
         {"-lhc", "--longhaul-cache"}, "SIZE",
         string_format("LongHaul: GPU memory cache for the MoE experts, which stay on disk; a number in MiB or with a K, M or G suffix, e.g. 512M, 1G, 2G (default: %zuM)\n"
         "a larger cache gives faster generation and prompt processing", params.longhaul_cache_size/(1024*1024)),

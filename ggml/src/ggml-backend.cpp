@@ -1207,7 +1207,40 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+[[noreturn]] static void ggml_sched_marker(ggml_tensor *, int, int, void *) {
+    GGML_ABORT("scheduler operation requires a scheduler");
+}
+
+struct ggml_sched_op {
+    ggml_custom_op_params custom;
+    ggml_backend_t backend;
+    ggml_backend_sched_executor execute;
+};
+
+ggml_tensor * ggml_backend_sched_custom_4d(
+        ggml_context * ctx, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+        ggml_tensor ** args, int n_args, ggml_backend_t backend, ggml_backend_sched_executor execute, void * userdata) {
+    GGML_ASSERT(backend && execute);
+    ggml_tensor * node = ggml_custom_4d(ctx, type, ne0, ne1, ne2, ne3, args, n_args, ggml_sched_marker, 1, userdata);
+    const ggml_sched_op op = { { ggml_sched_marker, 1, userdata }, backend, execute };
+    static_assert(sizeof(op) <= GGML_MAX_OP_PARAMS, "scheduler operation too large");
+    memcpy(node->op_params, &op, sizeof(op));
+    return node;
+}
+
+static ggml_sched_op ggml_sched_get_op(const ggml_tensor * node) {
+    if (node->op == GGML_OP_CUSTOM) {
+        ggml_sched_op op;
+        memcpy(&op, node->op_params, sizeof(op));
+        if (op.custom.fun == ggml_sched_marker) {
+            return op;
+        }
+    }
+    return {};
+}
+
 struct ggml_backend_sched_split {
+    ggml_tensor * executor_node;
     int backend_id;
     int i_start;
     int i_end;
@@ -1572,6 +1605,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int * node_backend_id = &tensor_backend_id(node);
+        if (node->op == GGML_OP_CUSTOM) {
+            if (auto backend = ggml_sched_get_op(node).backend) {
+                ggml_backend_sched_set_tensor_backend(sched, node, backend);
+            }
+        }
         // do not overwrite user assignments
         if (*node_backend_id == -1) {
             *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
@@ -1712,7 +1750,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                 }
             }
-        } else {
+        } else if (node->op != GGML_OP_CUSTOM || !ggml_sched_get_op(node).execute) {
             // assigned node: upgrade to higher prio backend if possible
             for (int b = 0; b < *node_backend_id; b++) {
                 if (sched->bufts[b] == sched->bufts[*node_backend_id] && ggml_backend_supports_op(sched->backends[b], node)) {
@@ -1782,6 +1820,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 break;
             }
         }
+        split->executor_node = nullptr;
         split->i_start = 0;
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
@@ -1799,9 +1838,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
             // check if we should start a new split based on the sources of the current node
             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
+            const bool executor = node->op == GGML_OP_CUSTOM && ggml_sched_get_op(node).execute;
             bool need_new_split = false;
             if (node_backend_id == cur_backend_id && split_has_nodes) {
-                need_new_split = sched->hv_tensor_split_start[hash_id(node)];
+                need_new_split = executor || split->executor_node || sched->hv_tensor_split_start[hash_id(node)];
                 for (int j = 0; j < GGML_MAX_SRC && !need_new_split; j++) {
                     struct ggml_tensor * src = node->src[j];
                     if (src == NULL) {
@@ -1838,6 +1878,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
             }
+            split->executor_node = executor ? node : nullptr;
             split_has_nodes = true;
 
             // find inputs that are not on the same backend
@@ -1959,7 +2000,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
-        ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+        if (!split->executor_node) {
+            ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+        }
     }
 
     // each dep is added to graph_copy as a GGML_OP_NONE node with the kept tensors as srcs
@@ -2375,7 +2418,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // gated: queue the split behind the gate, then wait for the earlier work and run the copy callback while the split waits
         // the backend encodes the split while the earlier splits compute, and starts it as soon as the gate opens
-        if (ggml_backend_sched_split_gated(sched, split)) {
+        if (!split->executor_node && ggml_backend_sched_split_gated(sched, split)) {
             ggml_backend_event_t gate = sched->gate_events[split_backend_id];
             ggml_backend_event_t done = sched->done_events[split_backend_id];
 
@@ -2421,7 +2464,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        if (!sched->callback_eval) {
+        if (split->executor_node) {
+            ggml_tensor * node = split->executor_node;
+            const auto op = ggml_sched_get_op(node);
+            GGML_ASSERT(op.backend == split_backend);
+            ggml_backend_synchronize(split_backend);
+            const bool observe = sched->callback_eval && sched->callback_eval(node, true, sched->callback_eval_user_data);
+            const auto ec = op.execute(split_backend, node, op.custom.userdata);
+            if (ec == GGML_STATUS_SUCCESS && observe && !sched->callback_eval(node, false, sched->callback_eval_user_data)) {
+                return GGML_STATUS_ABORTED;
+            }
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
+        } else if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;

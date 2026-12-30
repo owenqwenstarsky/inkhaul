@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
 
 #include "llama-expert-share.h"
 #include "llama-graph.h"
@@ -416,6 +417,9 @@ struct llama_moe_cache::impl {
     };
 
     struct layer {
+        impl * stream_cache = nullptr;
+        int32_t stream_layer = -1;
+        llama_moe_stream_weights weights = {};
         int32_t owner = -1; // layer that owns the experts, its LRU keys and slot map data are used (a loop pass reuses the experts of an earlier layer)
         std::vector<part> parts;            // empty if the layer is not cached, one per device with the expert split (the home device last)
         std::vector<ggml_tensor *> experts; // expert tensors on disk, in the order of the banks
@@ -491,6 +495,16 @@ struct llama_moe_cache::impl {
 
     const llama_model & model;
     int32_t n_expert_used;
+
+    ggml_backend_buffer_ptr stream_buffer;
+    ggml_abort_callback stream_abort = nullptr;
+    void * stream_abort_data = nullptr;
+    size_t stream_bytes = 0;
+    int64_t stream_compute_us = 0;
+    size_t streamed_layers = 0;
+    size_t streamed_waves = 0;
+    size_t streamed_routes = 0;
+    size_t streamed_experts = 0;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
@@ -1676,7 +1690,6 @@ struct llama_moe_cache::impl {
         layer & l = layers[il];
         part  & p = l.parts[ip];
         group & g = groups[p.ig];
-        device & d = devices[g.id];
 
         GGML_ASSERT(backend == lookup_backend(il, ip));
 
@@ -1745,8 +1758,17 @@ struct llama_moe_cache::impl {
             n_ids_d = ids_dev.size();
         }
 
+        return fill_slots(il, ip, ids_d, n_ids_d, true, backend, dst, graph);
+    }
+
+    bool fill_slots(int32_t il, int32_t ip, const int32_t * ids_d, size_t n_ids_d, bool advance,
+                    ggml_backend_t backend, ggml_tensor * dst, ggml_cgraph * graph) {
+        layer & l = layers[il];
+        part & p = l.parts[ip];
+        group & g = groups[p.ig];
+        device & d = devices[g.id];
         size_t n_hit = 0;
-        if (!g.lru.plan(l.owner, ids_d, n_ids_d, ids_n_tokens, il == l.owner, fills, n_hit)) {
+        if (!g.lru.plan(l.owner, ids_d, n_ids_d, ids_n_tokens, advance && il == l.owner, fills, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
 
@@ -1875,6 +1897,10 @@ struct llama_moe_cache::impl {
         d.st.bytes_store  += bytes_store;
         d.st.read_us      += t_read_us;
 
+        if (!dst) {
+            return true;
+        }
+
         // the first part synchronized the backend, the later parts can run while it computes
         if (ip == 0) {
             ggml_backend_tensor_set(dst, map, 0, ggml_nbytes(p.slot_map));
@@ -1885,6 +1911,148 @@ struct llama_moe_cache::impl {
         }
 
         return true;
+    }
+
+    static int32_t row_limit(int32_t tokens, int32_t used) {
+        return std::min(tokens*used, std::max(tokens, 1024));
+    }
+
+    bool enable_streaming(uint32_t tokens, bool no_alloc) {
+        if (split_expert || devices.size() != 1 || devices[0].is_rpc || devices[0].from_store ||
+                (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_BAILINGMOE3) ||
+                tokens <= max_ubatch() || tokens > (uint32_t) (INT32_MAX/n_expert_used)) {
+            return false;
+        }
+        device & d = devices[0];
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
+        if (!reg || (strcmp(ggml_backend_reg_name(reg), "MTL") != 0 && strcmp(ggml_backend_reg_name(reg), "CUDA") != 0)) {
+            return false;
+        }
+        size_t bytes = 0;
+        ggml_context_ptr ctx(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+        const auto width = model.hparams.n_embd;
+        auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, tokens);
+        auto * output = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, n_expert_used, tokens);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            layer & l = layers[il];
+            if (l.parts.empty()) {
+                continue;
+            }
+            const auto & ml = model.layers[il];
+            for (auto * w : l.experts) {
+                if (model.get_w_scale(w) || w->type == GGML_TYPE_NVFP4 || !get_experts(w, 0)) {
+                    return false;
+                }
+            }
+            if (!ml.ffn_down_exps || (!ml.ffn_gate_up_exps && (!ml.ffn_gate_exps || !ml.ffn_up_exps))) {
+                return false;
+            }
+            l.stream_cache = this;
+            l.stream_layer = il;
+            l.weights = { get_experts(ml.ffn_gate_exps, 0), get_experts(ml.ffn_up_exps, 0),
+                          get_experts(ml.ffn_down_exps, 0), get_experts(ml.ffn_gate_up_exps, 0),
+                          model.hparams.swiglu_clamp_exp[il], &model.prec_policy,
+                          { ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps, ml.ffn_gate_up_exps } };
+            const int32_t rows = row_limit(tokens, n_expert_used);
+            for (int32_t n : { 1, std::min(rows, 31), std::min(rows, 32), rows }) {
+                llama_moe_stream_graph graph(l.weights, input, output, n);
+                const size_t need = graph.required(d.backend, d.buft);
+                if (!need) {
+                    return false;
+                }
+                bytes = std::max(bytes, need);
+            }
+        }
+        if (!bytes || bytes > ggml_backend_buft_get_max_size(d.buft)) {
+            return false;
+        }
+        if (!no_alloc) {
+            stream_buffer.reset(ggml_backend_buft_alloc_buffer(d.buft, bytes));
+            if (!stream_buffer) {
+                return false;
+            }
+        }
+        stream_bytes = no_alloc ? bytes : ggml_backend_buffer_get_size(stream_buffer.get());
+        if (stream_buffer) {
+            ggml_backend_buffer_clear(stream_buffer.get(), 0);
+        }
+        LLAMA_LOG_INFO("LongHaul: streaming prefill, ubatch %u, workspace %.2f MiB\n", tokens, bytes/1048576.0);
+        return true;
+    }
+
+    ggml_status stream(layer & l, ggml_backend_t backend, ggml_tensor * out) {
+        const int32_t il = l.stream_layer;
+        auto & g = groups[l.parts[0].ig];
+        auto * selected = out->src[1];
+        if (selected->type != GGML_TYPE_I32 || selected->ne[0] <= 0 || selected->ne[0] > n_expert_used ||
+                selected->ne[1] != out->src[0]->ne[1] || !ggml_is_matrix(selected) || !ggml_is_contiguous(selected) ||
+                ggml_nelements(selected) > INT32_MAX || out->src[0]->type != GGML_TYPE_F32) {
+            return GGML_STATUS_FAILED;
+        }
+        const int32_t k = selected->ne[0];
+        ids_n_tokens = selected->ne[1];
+        ids.resize(ggml_nelements(selected));
+        ggml_backend_tensor_get(selected, ids.data(), 0, ggml_nbytes(selected));
+        const int32_t * map = g.lru.slot_map[l.owner];
+        llama_moe_stream_plan plan;
+        if (!plan.build(ids, k, g.lru.n_expert, map, g.n_slots, row_limit(ids_n_tokens, k))) {
+            return GGML_STATUS_FAILED;
+        }
+        if (trace) {
+            write_trace(il, k);
+        }
+        io_pool->cancel_background();
+        io_pool->wait_background();
+        pf.layer = -1;
+
+        std::vector<int32_t> tokens, slots, active;
+        for (size_t wi = 0; wi < plan.waves.size(); ++wi) {
+            const auto & wave = plan.waves[wi];
+            if (stream_abort && stream_abort(stream_abort_data)) {
+                return GGML_STATUS_ABORTED;
+            }
+            const auto * routes = plan.routes.data() + wave.first;
+            tokens.resize(wave.count);
+            slots.resize(wave.count);
+            active.resize(wave.count);
+            for (int i = 0; i < wave.count; ++i) {
+                active[i] = ids[routes[i]];
+                tokens[i] = routes[i]/k;
+            }
+            if (!wave.held) {
+                size_t next = wi + 1;
+                while (next < plan.waves.size() && plan.waves[next].held) {
+                    ++next;
+                }
+                fills.clear();
+                try {
+                    fill_slots(il, 0, active.data(), active.size(), next == plan.waves.size(), backend, nullptr, nullptr);
+                } catch (...) {
+                    drain_async_uploads();
+                    ggml_backend_synchronize(backend);
+                    g.lru.discard_fills(l.owner, fills);
+                    throw;
+                }
+                streamed_experts += g.lru.uniq.size();
+            }
+            for (int i = 0; i < wave.count; ++i) {
+                slots[i] = map[active[i]];
+                if (slots[i] < 0 || slots[i] >= g.n_slots) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
+            llama_moe_stream_graph graph(l.weights, out->src[0], out, wave.count);
+            const int64_t start = ggml_time_us();
+            const auto status = graph.run(backend, stream_buffer.get(), tokens.data(), slots.data(), routes);
+            if (status != GGML_STATUS_SUCCESS) {
+                return status;
+            }
+            stream_compute_us += ggml_time_us() - start;
+            ++streamed_waves;
+        }
+        ++streamed_layers;
+        streamed_routes += ids.size();
+        return GGML_STATUS_SUCCESS;
     }
 
     // expert split: count the selected experts of the layer that owns them, for the rebalance
@@ -1965,6 +2133,10 @@ struct llama_moe_cache::impl {
     }
 
     void log_stats() const {
+        if (streamed_layers) {
+            LLAMA_LOG_INFO("LongHaul stream: %zu layers, %zu waves, %zu routes, %zu distinct expert visits, %.2f ms wave execution\n",
+                           streamed_layers, streamed_waves, streamed_routes, streamed_experts, stream_compute_us/1e3);
+        }
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {
@@ -2038,6 +2210,45 @@ ggml_backend_t llama_moe_cache::home() const {
 
 int64_t llama_moe_cache::max_ubatch() const {
     return pimpl->max_ubatch();
+}
+
+bool llama_moe_cache::enable_streaming(uint32_t tokens, bool no_alloc) {
+    return pimpl->enable_streaming(tokens, no_alloc);
+}
+
+void llama_moe_cache::set_stream_abort(ggml_abort_callback callback, void * data) {
+    pimpl->stream_abort = callback;
+    pimpl->stream_abort_data = data;
+}
+
+bool llama_moe_cache::streaming() const {
+    return pimpl->stream_bytes != 0;
+}
+
+ggml_tensor * llama_moe_cache::build_stream(ggml_context * ctx, int32_t il, ggml_tensor * input, ggml_tensor * selected) const {
+    if (!streaming() || il < 0 || (size_t) il >= pimpl->layers.size()) {
+        return nullptr;
+    }
+    auto & l = pimpl->layers[il];
+    if (l.parts.empty()) {
+        return nullptr;
+    }
+    const auto & g = pimpl->groups[l.parts[0].ig];
+    if (g.n_slots >= g.lru.n_expert || ggml_nelements(selected) <= g.n_slots) {
+        return nullptr;
+    }
+    ggml_tensor * args[] = { ggml_is_contiguous(input) ? input : ggml_cont(ctx, input), ggml_cont(ctx, selected) };
+    auto execute = [](ggml_backend_t backend, ggml_tensor * dst, void * data) {
+        auto & layer = *static_cast<impl::layer *>(data);
+        try {
+            return layer.stream_cache->stream(layer, backend, dst);
+        } catch (const std::exception & ex) {
+            LLAMA_LOG_ERROR("LongHaul: layer %d stream failed: %s\n", layer.stream_layer, ex.what());
+            return GGML_STATUS_FAILED;
+        }
+    };
+    return ggml_backend_sched_custom_4d(ctx, GGML_TYPE_F32, input->ne[0], selected->ne[0], selected->ne[1], 1,
+                                        args, 2, backend(g.id), execute, &l);
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
@@ -2114,6 +2325,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         if (d.buf) {
             res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
         }
+    }
+    if (streaming()) {
+        res[pimpl->devices[0].buft] += pimpl->stream_bytes;
     }
     if (pimpl->buf_host) {
         size_t size_pf = pimpl->pf.mem.size();

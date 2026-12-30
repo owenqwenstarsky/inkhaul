@@ -545,9 +545,18 @@ llama_context::llama_context(
             if (cparams.longhaul_cache_size > 0) {
                 moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.longhaul_cache_size, cparams.longhaul_cache_sizes);
 
-                // the experts on disk have no other path, so every ubatch must fit in the cache
                 const int64_t max_ubatch = moe_cache->max_ubatch();
-                if ((int64_t) cparams.n_ubatch > max_ubatch) {
+                if (params.longhaul_stream_prefill && cparams.n_ubatch > max_ubatch) {
+                    const bool eligible = cparams.n_seq_max == 1 && cparams.n_rs_seq == 0 && !cparams.cb_eval &&
+                        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && model.loras.empty() &&
+                        (model.split_mode() == LLAMA_SPLIT_MODE_NONE || model.split_mode() == LLAMA_SPLIT_MODE_LAYER);
+                    if (!eligible || !moe_cache->enable_streaming(cparams.n_ubatch, model.no_alloc())) {
+                        LLAMA_LOG_WARN("LongHaul: streaming unavailable for this context or workspace, keeping cache limit\n");
+                    } else {
+                        moe_cache->set_stream_abort(abort_callback, abort_callback_data);
+                    }
+                }
+                if (!moe_cache->streaming() && (int64_t) cparams.n_ubatch > max_ubatch) {
                     LLAMA_LOG_WARN("%s: n_ubatch = %u is reduced to %" PRId64 " to fit the LongHaul cache, a larger cache gives faster prompt processing\n",
                         __func__, cparams.n_ubatch, max_ubatch);
                     cparams.n_ubatch = (uint32_t) max_ubatch;
@@ -851,6 +860,18 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+    }
+
+    if (moe_cache && moe_cache->streaming() && moe_cache->max_ubatch() < n_tokens) {
+        const uint32_t tail = moe_cache->max_ubatch();
+        std::vector<size_t> sizes(backend_ptrs.size());
+        if (!graph_reserve(tail, n_seqs, std::min(tail, n_outputs_pp), mctx.get(),
+                           model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
+            throw std::runtime_error("failed to reserve LongHaul tail graph");
+        }
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+        }
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -1359,6 +1380,9 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 
     this->abort_callback      = abort_callback;
     this->abort_callback_data = abort_callback_data;
+    if (moe_cache) {
+        moe_cache->set_stream_abort(abort_callback, abort_callback_data);
+    }
 
     for (auto & backend : backends) {
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
@@ -1567,11 +1591,15 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     return true;
 }
 
-void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
+bool llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
 
+    if (moe_cache && moe_cache->streaming() && n_adapters > 0) {
+        LLAMA_LOG_ERROR("LongHaul: recreate the context without streaming before applying LoRA adapters\n");
+        return false;
+    }
     if (adapters_lora_are_same(adapters, n_adapters, scales)) {
-        return;
+        return true;
     }
 
     loras.reset(new llama_adapter_loras());
@@ -1583,6 +1611,7 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
     }
 
     sched_need_reserve = true;
+    return true;
 }
 
 bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
@@ -4166,6 +4195,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.longhaul_stream_prefill     =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -4563,9 +4593,7 @@ int32_t llama_set_adapters_lora(
         GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
     }
 
-    ctx->set_adapters_lora(adapters, n_adapters, scales);
-
-    return 0;
+    return ctx->set_adapters_lora(adapters, n_adapters, scales) ? 0 : -1;
 }
 
 //
